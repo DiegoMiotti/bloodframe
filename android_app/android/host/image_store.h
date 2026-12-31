@@ -14,6 +14,7 @@
 typedef struct AndroidImage {
     uint8_t *rgba;
     uint32_t width, height;
+    uint64_t slot_gen;
 } AndroidImage;
 
 typedef struct AndroidImages {
@@ -42,9 +43,9 @@ static inline uint32_t android_image_put(AndroidImages *images, uint64_t id,
     if (!copy) return 0;
     memcpy(copy, rgba, len);
     free(slot->rgba);
-    *slot = (AndroidImage){ copy, (uint32_t)w, (uint32_t)h };
-    images->bytes = other + (uint32_t)len;
     images->generation++;
+    *slot = (AndroidImage){ copy, (uint32_t)w, (uint32_t)h, images->generation };
+    images->bytes = other + (uint32_t)len;
     return (uint32_t)id;
 }
 

@@ -1,0 +1,436 @@
+/// Bloodframe Android cdylib entrypoint driving BloodView via Vulkan + minimal JNI command bridge.
+namespace bloodframe_android
+
+extern service AndroidBridge {
+    fn register_view(vm: u64) -> i32 = "blood_android_register_view"
+    fn register_bridge(vm: u64) -> i32 = "bloodframe_register_bridge"
+}
+
+extern service GalleryBridge {
+    fn send_cmd(code: i32, data: [u8]) = "bloodframe_send_command"
+}
+
+struct HostState {
+    surface: ui.android.Surface<bloodframe_core.Msg>
+    app: bloodframe_core.AppState
+}
+
+@export("JNI_OnLoad")
+pub fn jni_on_load(vm: u64, _reserved: u64) -> i32 needs { AndroidBridge } {
+    let view_ver = AndroidBridge.register_view(vm)
+    if view_ver < 0i32 { return -1i32 }
+    let bridge_rc = AndroidBridge.register_bridge(vm)
+    if bridge_rc < 0i32 { return -1i32 }
+    view_ver
+}
+
+@export("blood_android_open")
+pub fn blood_android_open(_snapshot: [u8]) -> u64 {
+    let surface = ui.android.Surface.new<bloodframe_core.Msg>(2048u64, .Dark)
+    let app = bloodframe_core.AppState.new()
+    app.pending_cmds.push(.RequestPermission)
+    let host = HostState { surface: move surface, app: move app }
+    match std.hot.try_box_new<HostState>(move host) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+@export("blood_android_close")
+pub fn blood_android_close(handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    std.hot.try_box_drop<HostState>(handle)
+}
+
+@export("blood_android_snapshot")
+pub fn blood_android_snapshot(_handle: u64, mut _out: [u8]) -> u64 {
+    0u64
+}
+
+priv fn protected_texture_key(app: bloodframe_core.AppState) -> Option<bloodframe_core.TextureKey> {
+    match app.screen {
+        .Editor { .. } => .Some(.EditorPreview)
+        .Viewer { item_id } => .Some(.Full { id: item_id })
+        .Grid => .None
+    }
+}
+
+priv const MAX_IN_FLIGHT_THUMBS: u64 = 8u64
+
+priv fn upload_rgba_slice(
+    mut app: bloodframe_core.AppState,
+    handle: u64,
+    key: bloodframe_core.TextureKey,
+    w: u32,
+    h: u32,
+    pixels: [u8],
+) needs { ui.WindowHost } {
+    let existing_raw: u64 = match app.textures.peek(key) {
+        .Some(e) => {
+            if e.w == w && e.h == h {
+                e.image_id.raw.to_u64()
+            } else {
+                0u64
+            }
+        }
+        .None => 0u64
+    }
+    let bytes = w.to_u64() * h.to_u64() * 4u64
+    let prot = protected_texture_key(app)
+    app.textures.evict_for(bytes, existing_raw == 0u64, prot)
+    flush_releases(mut app, handle)
+
+    let uploaded_raw = ui.WindowHost.image(
+        handle,
+        existing_raw,
+        pixels,
+        w.to_u64(),
+        h.to_u64(),
+    )
+    if uploaded_raw == 0u64 { return }
+    let img_id = ui.ImageId { raw: uploaded_raw.to_u32() }
+    app.textures.put(key, img_id, w, h, prot)
+    let should_invalidate: bool = match key {
+        .Thumb { id } => bloodframe_core.is_item_in_grid_window(app, id)
+        .Full { .. } => true
+        .EditorPreview => true
+    }
+    if should_invalidate {
+        app.dirty_ui = true
+    }
+}
+
+priv fn upload_and_track(
+    mut app: bloodframe_core.AppState,
+    handle: u64,
+    key: bloodframe_core.TextureKey,
+    img: image.Image,
+) needs { ui.WindowHost } {
+    upload_rgba_slice(mut app, handle, key, img.w, img.h, img.pixels.view_of())
+}
+
+priv fn flush_releases(mut app: bloodframe_core.AppState, handle: u64) needs { ui.WindowHost } {
+    let releases = app.textures.drain_releases()
+    for i in 0..releases.len() {
+        let raw = releases[i].raw.to_u64()
+        if raw != 0u64 {
+            let _ = ui.WindowHost.release_image(handle, raw)
+        }
+    }
+    let evicted = app.textures.drain_evicted_thumbs()
+    for i in 0..evicted.len() {
+        let _ = app.requested_thumbs.remove(evicted[i])
+        let _ = app.in_flight_thumbs.remove(evicted[i])
+    }
+}
+
+priv fn flush_commands(mut app: bloodframe_core.AppState) needs { GalleryBridge } {
+    for i in 0..app.pending_cmds.len() {
+        let (code, payload) = bloodframe_core.encode_command(app.pending_cmds[i])
+        GalleryBridge.send_cmd(code, payload.view_of())
+    }
+    app.pending_cmds.clear()
+}
+
+priv fn touch_visible_thumbnails(mut app: bloodframe_core.AppState, vis_first: u64, vis_end: u64) {
+    if vis_first == app.grid_last_touch_first && vis_end == app.grid_last_touch_end {
+        return
+    }
+    app.grid_last_touch_first = vis_first
+    app.grid_last_touch_end = vis_end
+    let (cols, _, _, total_rows) = bloodframe_core.grid_metrics(app)
+    if total_rows == 0u64 { return }
+    let r0: u64 = if vis_first > 4u64 { vis_first - 4u64 } else { 0u64 }
+    let r1: u64 = if vis_end + 4u64 < total_rows { vis_end + 4u64 } else { total_rows }
+    let lo = r0 * cols
+    let hi = r1 * cols
+    let total = app.visible_indices.len()
+    if hi > total { hi = total }
+    for idx in lo..hi {
+        let ii = app.visible_indices[idx]
+        if ii < app.items.len() {
+            app.textures.touch(.Thumb { id: app.items[ii].id })
+        }
+    }
+}
+
+priv fn queue_row_range(
+    mut app: bloodframe_core.AppState,
+    r_start: u64,
+    r_end: u64,
+    cols: u64,
+    size_px: u32,
+    max_new: u32,
+    queued_so_far: u32,
+) -> u32 {
+    if r_start >= r_end || queued_so_far >= max_new { return queued_so_far }
+    let total = app.visible_indices.len()
+    let lo = r_start * cols
+    let hi = r_end * cols
+    if hi > total { hi = total }
+    let queued = queued_so_far
+    for idx in lo..hi {
+        if queued >= max_new || app.in_flight_thumbs.len() >= MAX_IN_FLIGHT_THUMBS {
+            break
+        }
+        let ii = app.visible_indices[idx]
+        if ii >= app.items.len() { continue }
+        let id = app.items[ii].id
+        if !app.requested_thumbs.contains(id) && app.textures.peek(.Thumb { id }).is_none() {
+            let _ = app.requested_thumbs.insert(id)
+            let _ = app.in_flight_thumbs.insert(id)
+            app.pending_cmds.push(.LoadThumb { item_id: id, size_px })
+            queued += 1u32
+        }
+    }
+    queued
+}
+
+priv fn queue_visible_thumbnails(
+    mut app: bloodframe_core.AppState,
+    vis_first: u64,
+    vis_end: u64,
+    fast_fling: bool,
+) {
+    if !app.has_permission { return }
+    if !(app.screen is .Grid) { return }
+    if fast_fling { return }
+    if app.in_flight_thumbs.len() >= MAX_IN_FLIGHT_THUMBS { return }
+    let cols_u32: u32 = if app.grid_cols == 4u8 { 4u32 } else { 3u32 }
+    let thumb_dp = app.viewport_w / cols_u32.to_f32()
+    let raw_px = std.f32.round(thumb_dp * app.scale * 0.72).to_u32()
+    let size_px: u32 = if raw_px < 144u32 { 144u32 } else if raw_px > 240u32 { 240u32 } else { raw_px }
+    if app.tab == bloodframe_core.Tab.Albums && app.active_album is .None {
+        let queued: u32 = 0u32
+        for i in 0..app.albums.len() {
+            if queued >= 4u32 || app.in_flight_thumbs.len() >= MAX_IN_FLIGHT_THUMBS { break }
+            if app.album_cover_id_at(i) is .Some(cid) {
+                if !app.requested_thumbs.contains(cid) && app.textures.peek(.Thumb { id: cid }).is_none() {
+                    let _ = app.requested_thumbs.insert(cid)
+                    let _ = app.in_flight_thumbs.insert(cid)
+                    app.pending_cmds.push(.LoadThumb { item_id: cid, size_px: 240u32 })
+                    queued += 1u32
+                }
+            }
+        }
+        return
+    }
+    let (cols, _, _, total_rows) = bloodframe_core.grid_metrics(app)
+    if total_rows == 0u64 { return }
+    let max_new: u32 = 6u32
+    // 1. Prioritize rows currently on screen.
+    let q = queue_row_range(mut app, vis_first, vis_end, cols, size_px, max_new, 0u32)
+    // 2. Prefetch rows immediately below the viewport.
+    let below_end: u64 = if vis_end + 5u64 < total_rows { vis_end + 5u64 } else { total_rows }
+    q = queue_row_range(mut app, vis_end, below_end, cols, size_px, max_new, q)
+    // 3. Prefetch rows immediately above the viewport.
+    let above_start: u64 = if vis_first > 3u64 { vis_first - 3u64 } else { 0u64 }
+    let _ = queue_row_range(mut app, above_start, vis_first, cols, size_px, max_new, q)
+}
+
+priv fn handle_external(mut state: HostState, handle: u64, code: u32, text: [u8]) needs { ui.WindowHost } {
+    if code == bloodframe_core.EXT_PERMISSION {
+        if bloodframe_core.decode_permission(text) is .Some(granted) {
+            state.app.has_permission = granted
+            if granted {
+                state.app.loading = true
+                state.app.pending_cmds.push(.RefreshMedia)
+            }
+            state.app.dirty_ui = true
+        }
+    } else if code == bloodframe_core.EXT_MEDIA_LIST {
+        if bloodframe_core.decode_media_list(text) is .Some(items) {
+            bloodframe_core.apply_media_list(mut state.app, move items)
+            let _ = bloodframe_core.sync_grid_window(mut state.app, state.app.grid_scroll_y, state.app.grid_view_h)
+            let (vf, ve) = bloodframe_core.grid_visible_rows(state.app, state.app.grid_scroll_y, state.app.grid_view_h)
+            queue_visible_thumbnails(mut state.app, vf, ve, false)
+        }
+    } else if code == bloodframe_core.EXT_THUMB_ENCODED {
+        if bloodframe_core.decode_raw_image_payload(text) is .Some(payload) {
+            let _ = state.app.in_flight_thumbs.remove(payload.id)
+            let cols: u32 = if state.app.grid_cols == 4u8 { 4u32 } else { 3u32 }
+            let px = std.f32.round((state.app.viewport_w / cols.to_f32()) * state.app.scale * 0.72).to_u32()
+            let target_px: u32 = if px < 144u32 { 144u32 } else if px > 240u32 { 240u32 } else { px }
+            if bloodframe_core.decode_thumbnail(payload.bytes.view_of(), target_px) is .Ok(img) {
+                upload_and_track(mut state.app, handle, .Thumb { id: payload.id }, img)
+            }
+            let (vf, ve) = bloodframe_core.grid_visible_rows(state.app, state.app.grid_scroll_y, state.app.grid_view_h)
+            queue_visible_thumbnails(mut state.app, vf, ve, false)
+        }
+    } else if code == bloodframe_core.EXT_THUMB_RGBA {
+        if text.len() >= 16u64 {
+            let id = std.bytes.load_u64_le(text, 0u64)
+            let w = std.bytes.load_u32_le(text, 8u64)
+            let h = std.bytes.load_u32_le(text, 12u64)
+            let _ = state.app.in_flight_thumbs.remove(id)
+            if w > 0u32 && h > 0u32 && w <= 8192u32 && h <= 8192u32 {
+                let expected = w.to_u64() * h.to_u64() * 4u64
+                if expected <= bloodframe_core.MAX_PROTOCOL_IMAGE_BYTES && text.len() - 16u64 == expected {
+                    upload_rgba_slice(mut state.app, handle, .Thumb { id }, w, h, text[16..text.len()])
+                }
+            }
+            let (vf, ve) = bloodframe_core.grid_visible_rows(state.app, state.app.grid_scroll_y, state.app.grid_view_h)
+            queue_visible_thumbnails(mut state.app, vf, ve, false)
+        }
+    } else if code == bloodframe_core.EXT_FULL_ENCODED {
+        if bloodframe_core.decode_raw_image_payload(text) is .Some(payload) {
+            let max_edge: u32 = if state.app.screen is .Editor { .. } { 2048u32 } else { 1440u32 }
+            if bloodframe_core.decode_for_viewport(payload.bytes.view_of(), max_edge) is .Ok(img) {
+                match state.app.screen {
+                    .Editor { item_id } => {
+                        if item_id == payload.id {
+                            bloodframe_core.set_editor_source(mut state.app, move img)
+                        } else {
+                            upload_and_track(mut state.app, handle, .Full { id: payload.id }, img)
+                        }
+                    }
+                    _ => upload_and_track(mut state.app, handle, .Full { id: payload.id }, img)
+                }
+            }
+        }
+    } else if code == bloodframe_core.EXT_FULL_RGBA {
+        if bloodframe_core.decode_rgba_image_payload(text) is .Some(payload) {
+            let img = image.Image { w: payload.w, h: payload.h, pixels: move payload.pixels }
+            match state.app.screen {
+                .Editor { item_id } => {
+                    if item_id == payload.id {
+                        bloodframe_core.set_editor_source(mut state.app, move img)
+                    } else {
+                        upload_and_track(mut state.app, handle, .Full { id: payload.id }, img)
+                    }
+                }
+                _ => upload_and_track(mut state.app, handle, .Full { id: payload.id }, img)
+            }
+        }
+    } else if code == bloodframe_core.EXT_ACTION_RESULT {
+        if bloodframe_core.decode_action_result(text) is .Some(res) {
+            bloodframe_core.apply_action_result(mut state.app, res)
+        }
+    } else if code == bloodframe_core.EXT_VIDEO_STATE {
+        if bloodframe_core.decode_video_state(text) is .Some(vs) {
+            state.app.video_playing = vs.playing
+            state.app.video_pos_ms = vs.pos_ms
+            state.app.video_dur_ms = vs.dur_ms
+            state.app.dirty_ui = true
+        }
+    }
+}
+
+priv fn update_display_scale(mut app: bloodframe_core.AppState, handle: u64) needs { ui.WindowHost } {
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(handle, mut slot) == 1u64 {
+        let sc = slot[0u64].scale
+        if sc > 0.0 && std.f32.is_finite(sc) {
+            app.scale = sc
+        }
+    }
+}
+
+@export("blood_android_event")
+pub fn blood_android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 needs { ui.WindowHost, ui.AndroidViewHost, GalleryBridge } {
+    if handle == 0u64 { return 0u32 }
+    let .Some(state) = std.hot.try_box_take<HostState>(handle) else { return 0u32 }
+
+    let pref: ui.MotionPref = if reduce_motion { .Reduced } else { .Full }
+    state.surface.inner.window.prefer(pref)
+    bloodframe_core.AppState.tick_toast(mut state.app, now_ns)
+
+    let host_ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    if kind == ui.android.EV_EXTERNAL {
+        handle_external(mut state, handle, a.to_u32(), text)
+    } else if kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(text) is .Some(edges) {
+            let combined = edges.combined()
+            state.app.insets = combined
+            let _ = state.surface.set_insets(combined)
+            state.app.dirty_ui = true
+        }
+    } else if kind == ui.android.EV_PINCH {
+        let ratio = std.f32.from_bits(mods)
+        let dx: f32 = if text.len() == 8u64 { std.bytes.load_i32_le(text, 0u64).to_f32() / 16.0 } else { 0.0 }
+        let dy: f32 = if text.len() == 8u64 { std.bytes.load_i32_le(text, 4u64).to_f32() / 16.0 } else { 0.0 }
+        bloodframe_core.on_pinch(mut state.app, ratio, dx, dy)
+    } else if kind == ui.engine.EV_RESIZE {
+        if a > 0i32 && b > 0i32 {
+            state.app.viewport_w = a.to_f32() / 16.0
+            state.app.viewport_h = b.to_f32() / 16.0
+        }
+        update_display_scale(mut state.app, handle)
+        ui.android.route_with(
+            mut state.surface.inner.window,
+            mut state.app,
+            host_ev,
+            bloodframe_core.draw_app,
+            bloodframe_core.on_msg,
+        )
+        state.app.dirty_ui = true
+    } else if kind == ui.engine.EV_KEY && a == 27i32 {
+        let _ = bloodframe_core.handle_back(mut state.app)
+    } else {
+        ui.android.route_with(
+            mut state.surface.inner.window,
+            mut state.app,
+            host_ev,
+            bloodframe_core.draw_app,
+            bloodframe_core.on_msg,
+        )
+    }
+
+    if state.app.dirty_ui {
+        state.surface.inner.window.invalidate()
+        state.app.dirty_ui = false
+    }
+
+    if kind == ui.engine.EV_TICK {
+        if state.app.edit_preview_dirty {
+            if state.app.edit_proxy is .Some(proxy) {
+                let preview = bloodframe_core.render_edited(proxy, state.app.edit_params)
+                upload_and_track(mut state.app, handle, .EditorPreview, preview)
+                state.surface.inner.window.invalidate()
+            }
+            state.app.edit_preview_dirty = false
+        }
+        if state.app.screen is .Grid && state.app.has_permission {
+            if state.app.tab == bloodframe_core.Tab.Albums && state.app.active_album is .None {
+                queue_visible_thumbnails(mut state.app, 0u64, 0u64, false)
+            } else {
+                let grid_id = bloodframe_core.grid_scroll_id()
+                let scroll_y = state.surface.inner.window.scroll_of(grid_id)
+                let view_h = match state.surface.inner.window.rect_of(grid_id) {
+                    .Some(r) => if r.h > 40.0 { r.h } else { state.app.viewport_h }
+                    .None => state.app.viewport_h
+                }
+                let scroll_delta = std.f32.abs(scroll_y - state.app.grid_last_scroll_y)
+                state.app.grid_last_scroll_y = scroll_y
+                if bloodframe_core.sync_grid_window(mut state.app, scroll_y, view_h) {
+                    state.surface.inner.window.invalidate()
+                }
+                let (_, tile, _, _) = bloodframe_core.grid_metrics(state.app)
+                let (vis_first, vis_end) = bloodframe_core.grid_visible_rows(state.app, state.app.grid_scroll_y, state.app.grid_view_h)
+                touch_visible_thumbnails(mut state.app, vis_first, vis_end)
+                let fast_fling = scroll_delta > tile * 1.4
+                queue_visible_thumbnails(mut state.app, vis_first, vis_end, fast_fling)
+            }
+        }
+        state.surface.frame_with(state.app, handle, bloodframe_core.draw_app)
+    }
+
+    flush_releases(mut state.app, handle)
+    flush_commands(mut state.app)
+
+    let flags = state.surface.view_requests(handle, 0u32, false)
+    if state.app.wants_back() {
+        flags = flags | ui.android.REQ_BACK
+    }
+    let _ = std.hot.try_box_put<HostState>(handle, move state)
+    flags
+}

@@ -152,10 +152,12 @@ typedef struct BloodVkFrame {
     VkBuffer vb;
     VkDeviceMemory vb_mem;
     void *vb_mapped;
-    uint32_t vb_capacity, pixel_capacity;
+    uint32_t vb_capacity, pixel_capacity, pixel_used;
     VkDescriptorSet pixel_set;
     uint64_t generation;
     uint32_t offsets[ANDROID_IMAGE_SLOTS];
+    uint32_t slot_caps[ANDROID_IMAGE_SLOTS];
+    uint64_t slot_gens[ANDROID_IMAGE_SLOTS];
     bool acquire_fence_pending;
 } BloodVkFrame;
 
@@ -1289,6 +1291,12 @@ static void vk_destroy_vb(const BloodAndroidRenderer *r, BloodVkFrame *f) {
     }
     if (f->vb != VK_NULL_HANDLE) { r->vk.DestroyBuffer(r->device, f->vb, NULL); f->vb = VK_NULL_HANDLE; }
     f->vb_capacity = 0u;
+    f->pixel_capacity = 0u;
+    f->pixel_used = 0u;
+    f->generation = 0u;
+    memset(f->offsets, 0, sizeof(f->offsets));
+    memset(f->slot_caps, 0, sizeof(f->slot_caps));
+    memset(f->slot_gens, 0, sizeof(f->slot_gens));
 }
 
 // Prefer HOST_CACHED while keeping HOST_COHERENT so rotated-card CPU readback
@@ -1311,6 +1319,7 @@ static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t need
     uint32_t pixels = r->images ? r->images->bytes : 0;
     if (needed == 0 || (needed <= f->vb_capacity && pixels <= f->pixel_capacity)) return true;
     uint32_t prefix = f->pixel_capacity ? f->pixel_capacity : 16;
+    if (pixels > 0u && prefix < 4u * 1024u * 1024u) prefix = 4u * 1024u * 1024u;
     while (prefix < pixels) prefix *= 2;
     if (needed > BLOOD_VK_MAX_QUADS) return false;
     uint32_t cap = f->vb_capacity == 0u ? BLOOD_VK_INITIAL_QUADS : f->vb_capacity;
@@ -1348,7 +1357,8 @@ static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t need
     vk_destroy_vb(r, f);
     f->vb = buf; f->vb_mem = mem; f->vb_mapped = mapped_tmp; f->vb_capacity = cap;
     f->pixel_capacity = prefix;
-    f->generation = 0;
+    f->pixel_used = 0u;
+    f->generation = 0u;
     VkDescriptorBufferInfo info = { .buffer = buf, .range = prefix };
     VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = f->pixel_set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -1358,16 +1368,51 @@ static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t need
 }
 
 // The fence protects both the packed RGBA8 prefix and the instance data that
-// follows it. A fresh renderer or buffer starts with no uploaded generation.
+// follows it. Only dirty image slots are copied; full repacking runs only when
+// newly grown slots no longer fit in the tail of the mapped pixel prefix.
 static void vk_upload_images(BloodVkFrame *f, const AndroidImages *images) {
     if (!images || f->generation == images->generation) return;
-    uint32_t offset = 0;
+    bool need_repack = false;
     for (uint32_t i = 0; i < ANDROID_IMAGE_SLOTS; i++) {
         AndroidImage image = images->slots[i];
-        if (!image.rgba) continue;
-        f->offsets[i] = offset / 4;
-        memcpy((uint8_t *)f->vb_mapped + offset, image.rgba, android_image_bytes(image));
-        offset += android_image_bytes(image);
+        if (!image.rgba) {
+            f->slot_gens[i] = 0u;
+            continue;
+        }
+        if (f->slot_gens[i] == image.slot_gen) continue;
+        uint32_t bytes = android_image_bytes(image);
+        if (f->slot_caps[i] >= bytes) {
+            memcpy((uint8_t *)f->vb_mapped + (size_t)f->offsets[i] * 4u, image.rgba, bytes);
+            f->slot_gens[i] = image.slot_gen;
+        } else if (bytes <= f->pixel_capacity - f->pixel_used) {
+            f->offsets[i] = f->pixel_used / 4u;
+            f->slot_caps[i] = bytes;
+            memcpy((uint8_t *)f->vb_mapped + f->pixel_used, image.rgba, bytes);
+            f->pixel_used += bytes;
+            f->slot_gens[i] = image.slot_gen;
+        } else {
+            need_repack = true;
+            break;
+        }
+    }
+    if (need_repack) {
+        uint32_t offset = 0u;
+        for (uint32_t i = 0; i < ANDROID_IMAGE_SLOTS; i++) {
+            AndroidImage image = images->slots[i];
+            if (!image.rgba) {
+                f->offsets[i] = 0u;
+                f->slot_caps[i] = 0u;
+                f->slot_gens[i] = 0u;
+                continue;
+            }
+            uint32_t bytes = android_image_bytes(image);
+            f->offsets[i] = offset / 4u;
+            f->slot_caps[i] = bytes;
+            f->slot_gens[i] = image.slot_gen;
+            memcpy((uint8_t *)f->vb_mapped + offset, image.rgba, bytes);
+            offset += bytes;
+        }
+        f->pixel_used = offset;
     }
     f->generation = images->generation;
 }
