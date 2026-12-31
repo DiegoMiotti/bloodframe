@@ -1,0 +1,125 @@
+/// Minimalist OLED dark palette and reusable style builders for Bloodframe.
+namespace bloodframe_core
+
+pub fn color_bg() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 1.0) }
+pub fn color_surface() -> ui.Color { ui.Color.srgb(20u8, 20u8, 24u8, 1.0) }
+pub fn color_surface_raised() -> ui.Color { ui.Color.srgb(30u8, 30u8, 36u8, 1.0) }
+pub fn color_surface_translucent() -> ui.Color { ui.Color.srgb(12u8, 12u8, 16u8, 0.86) }
+pub fn color_hairline() -> ui.Color { ui.Color.srgb(40u8, 40u8, 48u8, 1.0) }
+pub fn color_text() -> ui.Color { ui.Color.srgb(245u8, 245u8, 247u8, 1.0) }
+pub fn color_muted() -> ui.Color { ui.Color.srgb(154u8, 154u8, 166u8, 1.0) }
+pub fn color_accent() -> ui.Color { ui.Color.srgb(229u8, 57u8, 53u8, 1.0) }
+pub fn color_accent_soft() -> ui.Color { ui.Color.srgb(229u8, 57u8, 53u8, 0.18) }
+pub fn color_white() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+pub fn color_black() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 1.0) }
+pub fn color_clear() -> ui.Color { ui.Color.clear() }
+pub fn color_scrim() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 0.72) }
+pub fn color_tile_placeholder() -> ui.Color { ui.Color.srgb(24u8, 24u8, 30u8, 1.0) }
+
+pub fn font_title() -> ui.Font {
+    ui.Font { size_pt: 20.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_heading() -> ui.Font {
+    ui.Font { size_pt: 16.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_body() -> ui.Font {
+    ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR, explicit_face: true }
+}
+
+pub fn font_button() -> ui.Font {
+    ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, explicit_face: true }
+}
+
+pub fn font_caption() -> ui.Font {
+    ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, explicit_face: true }
+}
+
+pub fn font_mono() -> ui.Font {
+    ui.Font { size_pt: 11.0, face: ui.FACE_MONO, explicit_face: true, tabular_digits: true }
+}
+
+pub fn style_pill(mut v: ui.View<Msg>, active: bool) -> ui.StyleId {
+    let bg = if active { color_white() } else { color_surface() }
+    let fg = if active { color_black() } else { color_muted() }
+    let bd = if active { color_white() } else { color_hairline() }
+    v.style(ui.Style {
+        bg: .Some(bg)
+        pressed_bg: .Some(if active { color_text() } else { color_surface_raised() })
+        border: .Some(bd)
+        border_w: 1.0
+        color: .Some(fg)
+        radius: 18.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: font_button()
+    })
+}
+
+pub fn style_primary_btn(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(color_white())
+        pressed_bg: .Some(color_text())
+        color: .Some(color_black())
+        radius: 18.0
+        pad: ui.Insets.xy(14.0, 8.0)
+        font: font_button()
+    })
+}
+
+pub fn style_danger_btn(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(color_accent())
+        pressed_bg: .Some(ui.Color.srgb(200u8, 42u8, 38u8, 1.0))
+        color: .Some(color_white())
+        radius: 18.0
+        pad: ui.Insets.xy(14.0, 8.0)
+        font: font_button()
+    })
+}
+
+pub fn style_ghost_btn(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(color_surface())
+        pressed_bg: .Some(color_surface_raised())
+        border: .Some(color_hairline())
+        border_w: 1.0
+        color: .Some(color_text())
+        radius: 16.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: font_button()
+    })
+}
+
+pub fn format_duration(ms: u64) -> str {
+    let total_s = ms / 1000u64
+    let h = total_s / 3600u64
+    let m = (total_s % 3600u64) / 60u64
+    let sec = total_s % 60u64
+    let sec_s = if sec < 10u64 { "0${sec}" } else { "${sec}" }
+    if h > 0u64 {
+        let min_s = if m < 10u64 { "0${m}" } else { "${m}" }
+        "${h}:${min_s}:${sec_s}"
+    } else {
+        "${m}:${sec_s}"
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 { return "${bytes} B" }
+    let kb = bytes / 1024u64
+    if kb < 1024u64 { return "${kb} KB" }
+    let mb10 = (bytes * 10u64) / (1024u64 * 1024u64)
+    let whole = mb10 / 10u64
+    let frac = mb10 % 10u64
+    "${whole}.${frac} MB"
+}
+
+pub fn sort_label(order: SortOrder) -> str {
+    match order {
+        .DateDesc => "Recientes"
+        .DateAsc => "Antiguas"
+        .NameAsc => "Nombre"
+        .SizeDesc => "Tamaño"
+    }
+}

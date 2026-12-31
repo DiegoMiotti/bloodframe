@@ -1,0 +1,479 @@
+/// Minimalist OLED grid, filter bar, albums view, trash banner, and multi-select action bar.
+namespace bloodframe_core
+
+priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = v.style(ui.Style { color: .Some(color_text()), font: font_title() })
+    let sub_st = v.style(ui.Style { color: .Some(color_muted()), font: font_caption() })
+    let ghost = style_ghost_btn(mut v)
+    let active_pill = style_pill(mut v, true)
+    let header_st = v.style(ui.Style {
+        bg: .Some(color_bg())
+        pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0 }
+    })
+
+    v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: header_st }) { mut v =>
+        if s.selecting {
+            v.row("sel_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("cancel_sel", "✕", ghost, .ClearSelection)
+                v.text("sel_count", "${s.selected.len()} selec.", title_st)
+            }
+            v.row("sel_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("sel_all", "Todo", ghost, .SelectAllVisible)
+            }
+        } else if s.tab == Tab.Albums && s.active_album is .Some(idx) {
+            let alb_name = if idx.to_u64() < s.albums.len() { s.albums[idx.to_u64()] } else { "Álbum" }
+            v.row("alb_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("alb_back", "←", ghost, .ClearAlbum)
+                v.text("alb_title", alb_name, title_st)
+            }
+            v.row("alb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("btn_cols", "${s.grid_cols}×", ghost, .ToggleGridCols)
+                v.button_styled("btn_sel", "Selec.", ghost, .ToggleSelectMode)
+            }
+        } else {
+            v.col("brand", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("app_title", "Bloodframe", title_st)
+                if s.has_permission {
+                    let count_lbl = "${s.items.len() - s.trash_count()} elementos"
+                    v.text("app_sub", count_lbl, sub_st)
+                }
+            }
+            v.row("hdr_actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if s.has_permission {
+                    v.button_styled("btn_cols", "${s.grid_cols}×", ghost, .ToggleGridCols)
+                    v.button_styled("btn_sort", sort_label(s.sort), ghost, .CycleSort)
+                    v.button_styled("btn_sel", "Selec.", active_pill, .ToggleSelectMode)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_tabs(s: AppState, mut v: ui.View<Msg>) {
+    let trash_n = s.trash_count()
+    let trash_lbl = if trash_n > 0u64 { "Papelera (${trash_n})" } else { "Papelera" }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(color_bg())
+        pad: ui.Insets { left: 16.0, top: 2.0, right: 16.0, bottom: 10.0 }
+    })
+    let pill_all = style_pill(mut v, s.tab == Tab.All)
+    let pill_photos = style_pill(mut v, s.tab == Tab.Photos)
+    let pill_videos = style_pill(mut v, s.tab == Tab.Videos)
+    let pill_albums = style_pill(mut v, s.tab == Tab.Albums)
+    let pill_trash = style_pill(mut v, s.tab == Tab.Trash)
+
+    v.row("tabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: bar_st }) { mut v =>
+        v.button_styled("t_all", "Todas", pill_all, .SelectTab { tab: .All })
+        v.button_styled("t_photos", "Fotos", pill_photos, .SelectTab { tab: .Photos })
+        v.button_styled("t_videos", "Videos", pill_videos, .SelectTab { tab: .Videos })
+        v.button_styled("t_albums", "Álbumes", pill_albums, .SelectTab { tab: .Albums })
+        v.button_styled("t_trash", trash_lbl, pill_trash, .SelectTab { tab: .Trash })
+    }
+}
+
+priv fn draw_permission_prompt(mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(color_surface())
+        border: .Some(color_hairline())
+        border_w: 1.0
+        radius: 20.0
+        pad: ui.Insets.all(24.0)
+    })
+    let h_st = v.style(ui.Style { color: .Some(color_text()), font: font_heading() })
+    let p_st = v.style(ui.Style { color: .Some(color_muted()), font: font_body() })
+    let cta_st = style_primary_btn(mut v)
+
+    v.col("perm_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.col("perm_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+            v.text("perm_title", "Acceso a fotos y videos", h_st)
+            v.text("perm_desc", "Bloodframe lee tu galería localmente en tu dispositivo. Sin nube, sin rastreo.", p_st)
+            v.button_styled("perm_btn", "Permitir acceso", cta_st, .RequestPermission)
+        }
+    }
+}
+
+priv fn draw_empty(s: AppState, mut v: ui.View<Msg>) {
+    let h_st = v.style(ui.Style { color: .Some(color_text()), font: font_heading() })
+    let p_st = v.style(ui.Style { color: .Some(color_muted()), font: font_body() })
+    let label = match s.tab {
+        .Trash => "La papelera está vacía"
+        .Videos => "No hay videos"
+        .Photos => "No hay fotos"
+        .Albums => "No hay álbumes"
+        .All => if s.loading { "Cargando galería…" } else { "No hay elementos" }
+    }
+    let sub = if s.tab == Tab.Trash {
+        "Los elementos eliminados aparecerán aquí."
+    } else if s.loading {
+        "Leyendo MediaStore localmente."
+    } else {
+        "Toca actualizar para volver a buscar."
+    }
+    let ghost = style_ghost_btn(mut v)
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.all(32.0) }) { mut v =>
+        v.text("empty_t", label, h_st)
+        v.text("empty_s", sub, p_st)
+        if s.tab != Tab.Trash && !s.loading {
+            v.button_styled("empty_refresh", "Actualizar", ghost, .Refresh)
+        }
+    }
+}
+
+priv fn draw_albums_list(s: AppState, mut v: ui.View<Msg>) {
+    if s.albums.is_empty() {
+        draw_empty(s, mut v)
+        return
+    }
+    let pad_h: f32 = 16.0
+    let gap: f32 = 10.0
+    let avail = s.viewport_w - pad_h * 2.0 - gap
+    let card_w: f32 = if avail > 120.0 { avail * 0.5 } else { 140.0 }
+    let img_h: f32 = card_w * 0.78
+    let card_st = v.style(ui.Style {
+        bg: .Some(color_surface())
+        border: .Some(color_hairline())
+        border_w: 1.0
+        radius: 14.0
+        clip_children: true
+    })
+    let placeholder_st = v.style(ui.Style { bg: .Some(color_tile_placeholder()) })
+    let name_st = v.style(ui.Style { color: .Some(color_text()), font: font_heading() })
+    let cnt_st = v.style(ui.Style { color: .Some(color_muted()), font: font_caption() })
+
+    v.scroll("albums_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("albums_col", ui.Box { w: .Fill, h: .Hug, gap: gap, pad: ui.Insets { left: pad_h, top: 4.0, right: pad_h, bottom: 28.0 } }) { mut v =>
+            let total = s.albums.len()
+            let r: u64 = 0u64
+            while r < total {
+                v.row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: gap }) { mut v =>
+                    for c in 0..2u64 {
+                        let idx = r + c
+                        if idx >= total { break }
+                        let alb = s.albums[idx]
+                        let cnt = s.album_count_at(idx)
+                        let cover_id: ui.ImageId = match s.album_cover_id_at(idx) {
+                            .Some(cid) => match s.textures.peek(.Thumb { id: cid }) {
+                                .Some(e) => e.image_id
+                                .None => ui.ImageId.none()
+                            }
+                            .None => ui.ImageId.none()
+                        }
+                        v.col_at("alb", idx, ui.Box { w: .Fixed(card_w), h: .Hug, style: card_st }) { mut v =>
+                            if !cover_id.is_none() {
+                                v.image("cov", ui.Size { w: card_w, h: img_h }, cover_id)
+                            } else {
+                                v.rect("cov_ph", ui.Box { w: .Fixed(card_w), h: .Fixed(img_h), style: placeholder_st })
+                            }
+                            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                                v.text("n", alb, name_st)
+                                v.text("c", "${cnt}", cnt_st)
+                            }
+                        }
+                        v.on_click(.SelectAlbum { idx: idx.to_u32() })
+                    }
+                }
+                r += 2u64
+            }
+        }
+    }
+}
+
+priv fn draw_trash_banner(s: AppState, mut v: ui.View<Msg>) {
+    let n = s.trash_count()
+    if n == 0u64 { return }
+    let banner_st = v.style(ui.Style {
+        bg: .Some(color_surface())
+        border: .Some(color_hairline())
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let txt_st = v.style(ui.Style { color: .Some(color_muted()), font: font_caption() })
+    let danger_st = style_danger_btn(mut v)
+    v.row("trash_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 10.0 } }) { mut v =>
+        v.row("trash_banner", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: banner_st }) { mut v =>
+            v.text("trash_info", "${n} en la papelera", txt_st)
+            v.button_styled("btn_empty_trash", "Vaciar", danger_st, .RequestEmptyTrash)
+        }
+    }
+}
+
+pub fn grid_scroll_id() -> ui.Id {
+    ui.key("root").child("grid_screen").child("grid_main").child("grid_scroll")
+}
+
+pub fn grid_metrics(s: AppState) -> (u64, f32, f32, u64) {
+    let cols: u64 = if s.grid_cols == 4u8 { 4u64 } else { 3u64 }
+    let gap: f32 = 2.0
+    let raw_w = s.viewport_w - gap * (cols.to_f32() - 1.0)
+    let tile: f32 = if raw_w > 60.0 { raw_w / cols.to_f32() } else { 96.0 }
+    let row_stride: f32 = tile + gap
+    let total = s.visible_indices.len()
+    let total_rows: u64 = if total == 0u64 { 0u64 } else { (total + cols - 1u64) / cols }
+    (cols, tile, row_stride, total_rows)
+}
+
+pub fn grid_visible_rows(s: AppState, scroll_y: f32, view_h: f32) -> (u64, u64) {
+    let (_, _, row_stride, total_rows) = grid_metrics(s)
+    if total_rows == 0u64 || !(row_stride > 0.0) { return (0u64, 0u64) }
+    let safe_y: f32 = if scroll_y > 0.0 && std.f32.is_finite(scroll_y) { scroll_y } else { 0.0 }
+    let safe_h: f32 = if view_h > 40.0 && std.f32.is_finite(view_h) { view_h } else { s.viewport_h }
+    let first: u64 = (safe_y / row_stride).to_u64()
+    if first > total_rows { first = total_rows }
+    let end: u64 = ((safe_y + safe_h) / row_stride).to_u64() + 2u64
+    if end > total_rows { end = total_rows }
+    (first, end)
+}
+
+/// Keeps a generous materialized row window around the scroll viewport with hysteresis so most
+/// scroll frames stay paint-only without rebuilding the UI tree. Returns true when a rebuild is needed.
+pub fn sync_grid_window(mut s: AppState, scroll_y: f32, view_h: f32) -> bool {
+    let (_, _, _, total_rows) = grid_metrics(s)
+    s.grid_scroll_y = if scroll_y > 0.0 && std.f32.is_finite(scroll_y) { scroll_y } else { 0.0 }
+    s.grid_view_h = if view_h > 40.0 && std.f32.is_finite(view_h) { view_h } else { s.viewport_h }
+    if total_rows == 0u64 {
+        let changed = s.grid_win_first_row != 0u64 || s.grid_win_end_row != 0u64
+        s.grid_win_first_row = 0u64
+        s.grid_win_end_row = 0u64
+        return changed
+    }
+    let (vis_first, vis_end) = grid_visible_rows(s, s.grid_scroll_y, s.grid_view_h)
+    let margin: u64 = 10u64
+    let trigger: u64 = 3u64
+    let need_top = s.grid_win_first_row > 0u64 && vis_first < s.grid_win_first_row + trigger
+    let need_bot = s.grid_win_end_row < total_rows && vis_end + trigger > s.grid_win_end_row
+    let stale = s.grid_win_first_row > vis_first
+        || s.grid_win_end_row < vis_end
+        || s.grid_win_end_row > total_rows
+        || s.grid_win_end_row <= s.grid_win_first_row
+    if !need_top && !need_bot && !stale {
+        return false
+    }
+    let new_first: u64 = if vis_first > margin { vis_first - margin } else { 0u64 }
+    let new_end: u64 = if vis_end + margin < total_rows { vis_end + margin } else { total_rows }
+    let changed = new_first != s.grid_win_first_row || new_end != s.grid_win_end_row
+    s.grid_win_first_row = new_first
+    s.grid_win_end_row = new_end
+    changed
+}
+
+pub fn is_item_in_grid_window(s: AppState, item_id: u64) -> bool {
+    if !(s.screen is .Grid) { return false }
+    if s.tab == Tab.Albums && s.active_album is .None {
+        for i in 0..s.album_covers.len() {
+            if s.album_covers[i] == item_id { return true }
+        }
+        return false
+    }
+    let (cols, _, _, total_rows) = grid_metrics(s)
+    if total_rows == 0u64 { return false }
+    let w_first = if s.grid_win_first_row < total_rows { s.grid_win_first_row } else { 0u64 }
+    let w_end = if s.grid_win_end_row > w_first && s.grid_win_end_row <= total_rows {
+        s.grid_win_end_row
+    } else {
+        if total_rows < 32u64 { total_rows } else { 32u64 }
+    }
+    let lo = w_first * cols
+    let hi = w_end * cols
+    let total = s.visible_indices.len()
+    if hi > total { hi = total }
+    for idx in lo..hi {
+        let ii = s.visible_indices[idx]
+        if ii < s.items.len() && s.items[ii].id == item_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn draw_grid_items(s: AppState, mut v: ui.View<Msg>) {
+    let (cols, tile, row_stride, total_rows) = grid_metrics(s)
+    let gap: f32 = 2.0
+    let pad_bottom: f32 = s.insets.bottom + (if s.selecting { 96.0 } else { 24.0 })
+    let total = s.visible_indices.len()
+
+    let win_first = if s.grid_win_first_row < total_rows { s.grid_win_first_row } else { 0u64 }
+    let win_end = if s.grid_win_end_row > win_first && s.grid_win_end_row <= total_rows {
+        s.grid_win_end_row
+    } else {
+        let def_end = win_first + 32u64
+        if def_end < total_rows { def_end } else { total_rows }
+    }
+
+    let tile_plain = v.style(ui.Style { bg: .Some(color_tile_placeholder()) })
+    let tile_selected = v.style(ui.Style {
+        bg: .Some(color_tile_placeholder())
+        border: .Some(color_accent())
+        border_w: 3.0
+    })
+    let badge_bg = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.72))
+        radius: 6.0
+        pad: ui.Insets.xy(5.0, 2.0)
+    })
+    let badge_txt = v.style(ui.Style { color: .Some(color_white()), font: font_mono() })
+    let check_on = v.style(ui.Style {
+        bg: .Some(color_accent())
+        border: .Some(color_white())
+        border_w: 1.5
+        radius: 11.0
+        color: .Some(color_white())
+        font: font_caption()
+    })
+    let check_off = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.45))
+        border: .Some(color_white())
+        border_w: 1.5
+        radius: 11.0
+    })
+
+    v.scroll("grid_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("grid_rows", ui.Box { w: .Fill, h: .Hug, gap: gap, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: pad_bottom } }) { mut v =>
+            if win_first > 0u64 {
+                let top_h = win_first.to_f32() * row_stride - gap
+                if top_h > 0.0 {
+                    v.spacer("grid_top_sp", .Fixed(1.0), .Fixed(top_h))
+                }
+            }
+            for r in win_first..win_end {
+                let row_start = r * cols
+                v.row_ix(r, ui.Box { w: .Fill, h: .Fixed(tile), gap: gap }) { mut v =>
+                    for c in 0..cols {
+                        let idx = row_start + c
+                        if idx >= total { break }
+                        let item_idx = s.visible_indices[idx]
+                        if item_idx >= s.items.len() { continue }
+                        let it = s.items[item_idx]
+                        let is_sel = s.selecting && s.selected.contains(it.id)
+                        let img_id: ui.ImageId = match s.textures.peek(.Thumb { id: it.id }) {
+                            .Some(e) => e.image_id
+                            .None => ui.ImageId.none()
+                        }
+                        v.stack_at("t", it.id, ui.Box {
+                            w: .Fixed(tile)
+                            h: .Fixed(tile)
+                            style: if is_sel { tile_selected } else { tile_plain }
+                        }) { mut v =>
+                            if !img_id.is_none() {
+                                v.image("img", ui.Size { w: tile, h: tile }, img_id)
+                            }
+                            if it.kind == MediaKind.Video {
+                                v.col("vdw", ui.Box {
+                                    w: .Fill
+                                    h: .Fill
+                                    justify: .End
+                                    align: .End
+                                    pad: ui.Insets.all(5.0)
+                                }) { mut v =>
+                                    v.row("vd", ui.Box { w: .Hug, h: .Hug, style: badge_bg }) { mut v =>
+                                        v.text("vt", "▶ ${format_duration(it.duration_ms)}", badge_txt)
+                                    }
+                                }
+                            }
+                            if s.selecting {
+                                v.col("ckw", ui.Box {
+                                    w: .Fill
+                                    h: .Fill
+                                    justify: .Start
+                                    align: .End
+                                    pad: ui.Insets.all(6.0)
+                                }) { mut v =>
+                                    if is_sel {
+                                        v.row("ck", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: check_on }) { mut v =>
+                                            v.text("ckt", "✓", badge_txt)
+                                        }
+                                    } else {
+                                        v.rect("ck", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), style: check_off })
+                                    }
+                                }
+                            }
+                        }
+                        v.on_click(.OpenItem { item_id: it.id })
+                    }
+                }
+            }
+            if win_end < total_rows {
+                let bot_h = (total_rows - win_end).to_f32() * row_stride - gap
+                if bot_h > 0.0 {
+                    v.spacer("grid_bot_sp", .Fixed(1.0), .Fixed(bot_h))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_selection_bar(s: AppState, mut v: ui.View<Msg>) {
+    if !s.selecting { return }
+    let has_sel = s.selected.len() > 0u64
+    let bar_st = v.style(ui.Style {
+        bg: .Some(color_surface_translucent())
+        border: .Some(color_hairline())
+        border_w: 1.0
+        radius: 24.0
+        pad: ui.Insets.xy(12.0, 10.0)
+        overlay: true
+        blocks_input: true
+    })
+    let ghost = style_ghost_btn(mut v)
+    let danger = style_danger_btn(mut v)
+    let primary = style_primary_btn(mut v)
+
+    v.col("sel_bar_wrap", ui.Box {
+        w: .Fill
+        h: .Fill
+        justify: .End
+        align: .Center
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: s.insets.bottom + 14.0 }
+    }) { mut v =>
+        v.row("sel_bar", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+            if s.tab == Tab.Trash {
+                if has_sel {
+                    v.button_styled("act_restore", "Restaurar", primary, .RequestRestoreSelected)
+                    v.button_styled("act_del", "Eliminar", danger, .RequestDeleteSelected)
+                } else {
+                    v.button_styled("act_cancel", "Cancelar", ghost, .ClearSelection)
+                }
+            } else {
+                if has_sel {
+                    v.button_styled("act_share", "Compartir", ghost, .ShareSelected)
+                    v.button_styled("act_trash", "Papelera", ghost, .RequestTrashSelected)
+                    v.button_styled("act_del", "Eliminar", danger, .RequestDeleteSelected)
+                } else {
+                    v.button_styled("act_cancel", "Cancelar", ghost, .ClearSelection)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_grid(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(color_bg())
+        pad: ui.Insets { left: s.insets.left, top: s.insets.top, right: s.insets.right, bottom: 0.0 }
+    })
+    v.stack("grid_screen", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("grid_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_header(s, mut v)
+            if s.has_permission {
+                if !s.selecting {
+                    draw_tabs(s, mut v)
+                }
+                if s.tab == Tab.Albums && s.active_album is .None {
+                    draw_albums_list(s, mut v)
+                } else {
+                    if s.tab == Tab.Trash && !s.selecting {
+                        draw_trash_banner(s, mut v)
+                    }
+                    if s.visible_indices.is_empty() {
+                        draw_empty(s, mut v)
+                    } else {
+                        draw_grid_items(s, mut v)
+                    }
+                }
+            } else {
+                draw_permission_prompt(mut v)
+            }
+        }
+        draw_selection_bar(s, mut v)
+    }
+}

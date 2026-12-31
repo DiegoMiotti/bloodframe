@@ -1,0 +1,89 @@
+/// Top-level Bloodframe view routing, confirmation dialog, and toast banner.
+namespace bloodframe_core
+
+priv fn draw_confirm_dialog(s: AppState, mut v: ui.View<Msg>) {
+    if s.confirm == ConfirmAction.None { return }
+    let (title, body, cta) = match s.confirm {
+        .DeleteSelected => (
+            "¿Eliminar ${s.selected.len()} elementos?",
+            "Esta acción borrará los archivos definitivamente.",
+            "Eliminar",
+        )
+        .DeleteSingle { .. } => (
+            "¿Eliminar definitivamente?",
+            "El archivo dejará de estar en tu dispositivo.",
+            "Eliminar",
+        )
+        .EmptyTrash => (
+            "¿Vaciar papelera?",
+            "Se eliminarán ${s.trash_count()} elementos para siempre.",
+            "Vaciar",
+        )
+        .None => ("", "", "")
+    }
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(color_scrim())
+        overlay: true
+        blocks_input: true
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(color_surface())
+        border: .Some(color_hairline())
+        border_w: 1.0
+        radius: 22.0
+        pad: ui.Insets.all(22.0)
+    })
+    let t_st = v.style(ui.Style { color: .Some(color_text()), font: font_heading() })
+    let b_st = v.style(ui.Style { color: .Some(color_muted()), font: font_body() })
+    let ghost = style_ghost_btn(mut v)
+    let danger = style_danger_btn(mut v)
+
+    v.col("confirm_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0), style: scrim_st }) { mut v =>
+        v.col("confirm_card", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: card_st }) { mut v =>
+            v.text("cf_title", title, t_st)
+            v.text("cf_body", body, b_st)
+            v.row("cf_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { mut v =>
+                v.button_styled("cf_cancel", "Cancelar", ghost, .ConfirmCancel)
+                v.button_styled("cf_yes", cta, danger, .ConfirmYes)
+            }
+        }
+    }
+}
+
+priv fn draw_toast(s: AppState, mut v: ui.View<Msg>) {
+    let .Some(msg) = s.toast else { return }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(color_surface_raised())
+        border: .Some(color_hairline())
+        border_w: 1.0
+        radius: 20.0
+        pad: ui.Insets.xy(16.0, 10.0)
+        overlay: true
+        blocks_input: false
+    })
+    let txt_st = v.style(ui.Style { color: .Some(color_text()), font: font_button() })
+    v.col("toast_wrap", ui.Box {
+        w: .Fill
+        h: .Fill
+        justify: .End
+        align: .Center
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: s.insets.bottom + 78.0 }
+    }) { mut v =>
+        v.row("toast_pill", ui.Box { w: .Hug, h: .Hug, style: pill_st }) { mut v =>
+            v.text("toast_txt", msg, txt_st)
+        }
+        v.on_click(.DismissToast)
+    }
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        match s.screen {
+            .Grid => draw_grid(s, mut v)
+            .Viewer { item_id } => draw_viewer(s, item_id, mut v)
+            .Editor { item_id } => draw_editor(s, item_id, mut v)
+        }
+        draw_toast(s, mut v)
+        draw_confirm_dialog(s, mut v)
+    }
+}

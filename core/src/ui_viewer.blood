@@ -1,0 +1,158 @@
+/// Full-screen photo and translucent video viewer with metadata drawer and actions.
+namespace bloodframe_core
+
+priv fn fit_size(src_w: u32, src_h: u32, max_w: f32, max_h: f32, zoom: f32) -> (f32, f32) {
+    if src_w == 0u32 || src_h == 0u32 || max_w <= 1.0 || max_h <= 1.0 {
+        return (max_w, max_h)
+    }
+    let sw = src_w.to_f32()
+    let sh = src_h.to_f32()
+    let scale_x = max_w / sw
+    let scale_y = max_h / sh
+    let s = if scale_x < scale_y { scale_x } else { scale_y }
+    let z = if zoom >= 1.0 { zoom } else { 1.0 }
+    (sw * s * z, sh * s * z)
+}
+
+pub fn draw_viewer(s: AppState, item_id: u64, mut v: ui.View<Msg>) {
+    let .Some(item) = s.find_item(item_id) else {
+        draw_grid(s, mut v)
+        return
+    }
+    let is_video = item.kind == MediaKind.Video
+    // Keep video background fully transparent so the underlying hardware SurfaceView shines through.
+    let bg_st = if is_video {
+        v.style(ui.Style {})
+    } else {
+        v.style(ui.Style { bg: .Some(color_bg()) })
+    }
+    let hud_st = v.style(ui.Style {
+        bg: .Some(color_surface_translucent())
+        border: .Some(color_hairline())
+        border_w: 1.0
+        radius: 18.0
+        pad: ui.Insets.xy(12.0, 8.0)
+        overlay: true
+        blocks_input: true
+    })
+    let title_st = v.style(ui.Style { color: .Some(color_white()), font: font_heading() })
+    let sub_st = v.style(ui.Style { color: .Some(color_muted()), font: font_caption() })
+    let mono_st = v.style(ui.Style { color: .Some(color_white()), font: font_mono() })
+    let ghost = style_ghost_btn(mut v)
+    let danger = style_danger_btn(mut v)
+    let primary = style_primary_btn(mut v)
+
+    v.stack("viewer_screen", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        // Interactive media canvas (tap toggles chrome)
+        v.col("viewer_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if !is_video {
+                let entry_opt = match s.textures.peek(.Full { id: item.id }) {
+                    .Some(e) => Option.Some(e)
+                    .None => s.textures.peek(.Thumb { id: item.id })
+                }
+                match entry_opt {
+                    .Some(e) => {
+                        let (dw, dh) = fit_size(e.w, e.h, s.viewport_w, s.viewport_h, s.viewer_zoom)
+                        let clip_st = v.style(ui.Style { clip_children: true })
+                        v.col("img_clip", ui.Box { w: .Fixed(s.viewport_w), h: .Fixed(s.viewport_h), align: .Center, justify: .Center, style: clip_st }) { mut v =>
+                            v.image("full_img_${item.id}", ui.Size { w: dw, h: dh }, e.image_id)
+                        }
+                    }
+                    .None => {
+                        v.text("loading_lbl", "Cargando…", sub_st)
+                    }
+                }
+            } else {
+                v.rect("video_passthrough", ui.Box { w: .Fill, h: .Fill })
+            }
+        }
+        v.on_click(.ViewerToggleChrome)
+
+        if s.viewer_chrome {
+            // Top bar
+            v.col("v_top_wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                justify: .Start
+                pad: ui.Insets { left: s.insets.left + 12.0, top: s.insets.top + 8.0, right: s.insets.right + 12.0, bottom: 0.0 }
+            }) { mut v =>
+                v.row("v_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0, style: hud_st }) { mut v =>
+                    v.row("v_tl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.button_styled("v_back", "←", ghost, .BackPressed)
+                        v.col("v_titles", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                            v.text("v_name", item.name, title_st)
+                            v.text("v_meta", "${item.width}×${item.height} · ${format_bytes(item.size_bytes)}", sub_st)
+                        }
+                    }
+                    v.row("v_tr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        if !is_video && s.viewer_zoom > 1.05 {
+                            v.button_styled("v_zoom_rst", "1×", ghost, .ViewerResetZoom)
+                        }
+                        v.button_styled("v_info_btn", "Info", ghost, .ViewerToggleInfo)
+                    }
+                }
+            }
+
+            // Bottom action bar (+ video transport if video)
+            v.col("v_bot_wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                justify: .End
+                align: .Center
+                gap: 8.0
+                pad: ui.Insets { left: s.insets.left + 12.0, top: 0.0, right: s.insets.right + 12.0, bottom: s.insets.bottom + 14.0 }
+            }) { mut v =>
+                if is_video {
+                    v.row("vid_bar", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: hud_st }) { mut v =>
+                        v.button_styled("vid_pp", if s.video_playing { "⏸ Pausa" } else { "▶ Reproducir" }, primary, .ViewerToggleVideo)
+                        v.text("vid_time", "${format_duration(s.video_pos_ms)} / ${format_duration(if s.video_dur_ms > 0u64 { s.video_dur_ms } else { item.duration_ms })}", mono_st)
+                    }
+                }
+                v.row("v_nav", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: hud_st }) { mut v =>
+                    v.button_styled("v_prev", "‹", ghost, .ViewerPrev)
+                    if item.trashed {
+                        v.button_styled("v_restore", "Restaurar", primary, .ViewerRestore)
+                        v.button_styled("v_del", "Eliminar", danger, .ViewerDelete)
+                    } else {
+                        if !is_video {
+                            v.button_styled("v_edit", "Editar", primary, .OpenEditor { item_id: item.id })
+                        }
+                        v.button_styled("v_share", "Compartir", ghost, .ViewerShare)
+                        v.button_styled("v_trash", "Papelera", ghost, .ViewerTrash)
+                        v.button_styled("v_del", "Borrar", danger, .ViewerDelete)
+                    }
+                    v.button_styled("v_next", "›", ghost, .ViewerNext)
+                }
+            }
+        }
+
+        if s.viewer_info {
+            let card_st = v.style(ui.Style {
+                bg: .Some(color_surface_translucent())
+                border: .Some(color_hairline())
+                border_w: 1.0
+                radius: 20.0
+                pad: ui.Insets.all(18.0)
+                overlay: true
+                blocks_input: true
+            })
+            v.col("info_wrap", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+                v.col("info_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                    v.row("info_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("info_t", "Detalles", title_st)
+                        v.button_styled("info_close", "✕", ghost, .ViewerToggleInfo)
+                    }
+                    v.text("i_name", "Archivo: ${item.name}", sub_st)
+                    let alb_disp = if item.album.is_empty() { "General" } else { item.album }
+                    v.text("i_album", "Álbum: ${alb_disp}", sub_st)
+                    v.text("i_dim", "Resolución: ${item.width} × ${item.height} px", sub_st)
+                    v.text("i_size", "Tamaño: ${format_bytes(item.size_bytes)}", sub_st)
+                    v.text("i_mime", "Formato: ${item.mime}", sub_st)
+                    if is_video {
+                        v.text("i_dur", "Duración: ${format_duration(item.duration_ms)}", sub_st)
+                    }
+                }
+            }
+        }
+    }
+}

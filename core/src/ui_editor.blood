@@ -1,0 +1,146 @@
+/// Pure-Blood live photo editor UI (adjustments, rotate/flip/crop, filters).
+namespace bloodframe_core
+
+priv fn on_brightness_slide(val: f32) -> Msg { .EditorSetBrightness { val: std.f32.round(val).to_i32() } }
+priv fn on_contrast_slide(val: f32) -> Msg { .EditorSetContrast { val: std.f32.round(val).to_i32() } }
+priv fn on_saturation_slide(val: f32) -> Msg { .EditorSetSaturation { val: std.f32.round(val).to_i32() } }
+priv fn on_warmth_slide(val: f32) -> Msg { .EditorSetWarmth { val: std.f32.round(val).to_i32() } }
+
+priv fn draw_slider_row(
+    key: str,
+    label: str,
+    val: i32,
+    width: f32,
+    mut v: ui.View<Msg>,
+    on_change: |f32| -> Msg,
+) {
+    let lbl_st = v.style(ui.Style { color: .Some(color_muted()), font: font_caption() })
+    let val_st = v.style(ui.Style { color: .Some(color_text()), font: font_mono() })
+    let spec = ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width }
+    v.col("srow_${key}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("smeta_${key}", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("slbl_${key}", label, lbl_st)
+            v.text("sval_${key}", "${val}", val_st)
+        }
+        ui.kit.slider(mut v, "sl_${key}", label, val.to_f32(), spec, .Dark, on_change)
+    }
+}
+
+priv fn draw_editor_tools(s: AppState, mut v: ui.View<Msg>) {
+    let dock_st = v.style(ui.Style {
+        bg: .Some(color_surface())
+        border: .Some(color_hairline())
+        border_w: 1.0
+        pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: s.insets.bottom + 14.0 }
+    })
+    let tab_adj = style_pill(mut v, s.edit_tool == EditorTool.Adjust)
+    let tab_crop = style_pill(mut v, s.edit_tool == EditorTool.Crop)
+    let tab_filt = style_pill(mut v, s.edit_tool == EditorTool.Filter)
+    let ghost = style_ghost_btn(mut v)
+    let sl_w = if s.viewport_w > 120.0 { s.viewport_w - 40.0 } else { 220.0 }
+
+    v.col("ed_dock", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: dock_st }) { mut v =>
+        match s.edit_tool {
+            .Adjust => {
+                v.col("adj_panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    draw_slider_row("bri", "Brillo", s.edit_params.brightness, sl_w, mut v, on_brightness_slide)
+                    draw_slider_row("con", "Contraste", s.edit_params.contrast, sl_w, mut v, on_contrast_slide)
+                    draw_slider_row("sat", "Saturación", s.edit_params.saturation, sl_w, mut v, on_saturation_slide)
+                    draw_slider_row("wrm", "Calidez", s.edit_params.warmth, sl_w, mut v, on_warmth_slide)
+                }
+            }
+            .Crop => {
+                let p_orig = style_pill(mut v, s.edit_params.crop == CropPreset.Original)
+                let p_1x1 = style_pill(mut v, s.edit_params.crop == CropPreset.Square1x1)
+                let p_4x3 = style_pill(mut v, s.edit_params.crop == CropPreset.Ratio4x3)
+                let p_16x9 = style_pill(mut v, s.edit_params.crop == CropPreset.Ratio16x9)
+                let p_3x4 = style_pill(mut v, s.edit_params.crop == CropPreset.Ratio3x4)
+                v.col("crop_panel", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    v.row("rot_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .Center }) { mut v =>
+                        v.button_styled("btn_rccw", "↺ -90°", ghost, .EditorRotateCcw)
+                        v.button_styled("btn_rcw", "↻ +90°", ghost, .EditorRotateCw)
+                        v.button_styled("btn_fh", "⇆ H", style_pill(mut v, s.edit_params.flip_h), .EditorFlipH)
+                        v.button_styled("btn_fv", "⇅ V", style_pill(mut v, s.edit_params.flip_v), .EditorFlipV)
+                    }
+                    v.row("ratio_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, justify: .Center }) { mut v =>
+                        v.button_styled("c_orig", "Libre", p_orig, .EditorSetCrop { crop: .Original })
+                        v.button_styled("c_1x1", "1:1", p_1x1, .EditorSetCrop { crop: .Square1x1 })
+                        v.button_styled("c_4x3", "4:3", p_4x3, .EditorSetCrop { crop: .Ratio4x3 })
+                        v.button_styled("c_16x9", "16:9", p_16x9, .EditorSetCrop { crop: .Ratio16x9 })
+                        v.button_styled("c_3x4", "3:4", p_3x4, .EditorSetCrop { crop: .Ratio3x4 })
+                    }
+                }
+            }
+            .Filter => {
+                let f_none = style_pill(mut v, s.edit_params.filter == FilterPreset.None)
+                let f_mono = style_pill(mut v, s.edit_params.filter == FilterPreset.Mono)
+                let f_vivid = style_pill(mut v, s.edit_params.filter == FilterPreset.Vivid)
+                let f_sepia = style_pill(mut v, s.edit_params.filter == FilterPreset.Sepia)
+                let f_hc = style_pill(mut v, s.edit_params.filter == FilterPreset.HighContrast)
+                v.row("filt_panel", ui.Box { w: .Fill, h: .Hug, gap: 6.0, justify: .Center }) { mut v =>
+                    v.button_styled("f_none", "Original", f_none, .EditorSetFilter { filter: .None })
+                    v.button_styled("f_mono", "B&N", f_mono, .EditorSetFilter { filter: .Mono })
+                    v.button_styled("f_vivid", "Vívido", f_vivid, .EditorSetFilter { filter: .Vivid })
+                    v.button_styled("f_sepia", "Sepia", f_sepia, .EditorSetFilter { filter: .Sepia })
+                    v.button_styled("f_hc", "Contraste", f_hc, .EditorSetFilter { filter: .HighContrast })
+                }
+            }
+        }
+        v.row("ed_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .Center }) { mut v =>
+            v.button_styled("et_adj", "Ajustes", tab_adj, .EditorSelectTool { tool: .Adjust })
+            v.button_styled("et_crop", "Recorte", tab_crop, .EditorSelectTool { tool: .Crop })
+            v.button_styled("et_filt", "Filtros", tab_filt, .EditorSelectTool { tool: .Filter })
+        }
+    }
+}
+
+pub fn draw_editor(s: AppState, item_id: u64, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(color_bg())
+        pad: ui.Insets { left: s.insets.left, top: s.insets.top, right: s.insets.right, bottom: 0.0 }
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(color_bg())
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let title_st = v.style(ui.Style { color: .Some(color_text()), font: font_heading() })
+    let muted_st = v.style(ui.Style { color: .Some(color_muted()), font: font_body() })
+    let ghost = style_ghost_btn(mut v)
+    let primary = style_primary_btn(mut v)
+
+    v.col("editor_screen", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.row("ed_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+            v.button_styled("ed_cancel", "Cancelar", ghost, .EditorCancel)
+            v.text("ed_title", "Editar", title_st)
+            v.row("ed_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if s.edit_dirty {
+                    v.button_styled("ed_reset", "Restablecer", ghost, .EditorReset)
+                }
+                v.button_styled("ed_save", if s.edit_saving { "Guardando…" } else { "Guardar" }, primary, .EditorSave)
+            }
+        }
+
+        v.col("ed_preview", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(12.0) }) { mut v =>
+            let preview_opt = match s.textures.peek(.EditorPreview) {
+                .Some(e) => Option.Some(e)
+                .None => match s.textures.peek(.Full { id: item_id }) {
+                    .Some(e) => Option.Some(e)
+                    .None => s.textures.peek(.Thumb { id: item_id })
+                }
+            }
+            match preview_opt {
+                .Some(e) => {
+                    let max_w = if s.viewport_w > 48.0 { s.viewport_w - 24.0 } else { 200.0 }
+                    let max_h = if s.viewport_h > 360.0 { s.viewport_h - 320.0 } else { 240.0 }
+                    let (dw, dh) = fit_size(e.w, e.h, max_w, max_h, 1.0)
+                    v.image("ed_img", ui.Size { w: dw, h: dh }, e.image_id)
+                }
+                .None => {
+                    v.text("ed_loading", "Cargando original…", muted_st)
+                }
+            }
+        }
+
+        draw_editor_tools(s, mut v)
+    }
+}

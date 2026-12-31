@@ -1,0 +1,57 @@
+namespace bloodframe_core
+
+test "headless ui renders grid viewer and editor without traps" {
+    let s = AppState.new()
+    s.has_permission = true
+    apply_media_list(mut s, [
+        MediaItem {
+            id: 42u64
+            kind: .Photo
+            width: 800u32
+            height: 600u32
+            size_bytes: 500_000u64
+            date_sec: 1_700_000_000i64
+            duration_ms: 0u64
+            trashed: false
+            name: "sunset.jpg"
+            album: "Viajes"
+            mime: "image/jpeg"
+        },
+        MediaItem {
+            id: 43u64
+            kind: .Video
+            width: 1280u32
+            height: 720u32
+            size_bytes: 2_500_000u64
+            date_sec: 1_700_000_010i64
+            duration_ms: 9000u64
+            trashed: false
+            name: "clip.mp4"
+            album: "Viajes"
+            mime: "video/mp4"
+        },
+    ])
+    let w = ui.Scene.open<Msg>(256, 412.0, 915.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let _ = w.step_with(s, mut shell, text, draw_app)
+
+    // Switch to viewer
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = on_msg(mut s, .OpenItem { item_id: 42u64 }, move cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, text, draw_app)
+
+    // Switch to editor
+    let cmds2 = ui.Cmds.new<Msg>()
+    let _ = on_msg(mut s, .OpenEditor { item_id: 42u64 }, move cmds2)
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, text, draw_app)
+
+    // Back to viewer -> grid
+    assert handle_back(mut s)
+    assert s.screen == Screen.Viewer { item_id: 42u64 }
+    assert handle_back(mut s)
+    assert s.screen == Screen.Grid
+}
