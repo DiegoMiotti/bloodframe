@@ -1,0 +1,18 @@
+# Upstream Blood v0.0.28 Android Vulkan host & BloodView (from anomalyco/blood)
+android/java/org/bloodlang/ui/** linguist-vendored
+android_app/ui_*.h linguist-vendored
+android_app/mac/** linguist-vendored
+android_app/android/AndroidApp.h linguist-vendored
+android_app/android/host/a11y_announce.h linguist-vendored
+android_app/android/host/android_renderer.h linguist-vendored
+android_app/android/host/font_assets.h linguist-vendored
+android_app/android/host/image_store.h linguist-vendored
+android_app/android/host/native_activity.c linguist-vendored
+android_app/android/host/text_android.* linguist-vendored
+android_app/android/host/text_atlas_android.* linguist-vendored
+android_app/android/host/view_jni.inc linguist-vendored
+android_app/android/host/vulkan_android.* linguist-vendored
+android_app/android/host/vulkan_text_android.* linguist-vendored
+
+# Precompiled SPIR-V shader byte headers
+android_app/android/host/shaders*_spv.h linguist-generated=true linguist-vendored
