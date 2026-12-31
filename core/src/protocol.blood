@@ -1,0 +1,255 @@
+/// Compact little-endian binary wire protocol between Blood and the Android Java host.
+namespace bloodframe_core
+
+// Java -> Blood (EV_EXTERNAL codes)
+pub const EXT_PERMISSION: u32 = 1u32
+pub const EXT_MEDIA_LIST: u32 = 2u32
+pub const EXT_THUMB_ENCODED: u32 = 3u32
+pub const EXT_THUMB_RGBA: u32 = 4u32
+pub const EXT_FULL_ENCODED: u32 = 5u32
+pub const EXT_FULL_RGBA: u32 = 6u32
+pub const EXT_ACTION_RESULT: u32 = 7u32
+pub const EXT_VIDEO_STATE: u32 = 8u32
+
+// Blood -> Java command codes
+pub const CMD_REQUEST_PERMISSION: i32 = 1i32
+pub const CMD_REFRESH_MEDIA: i32 = 2i32
+pub const CMD_LOAD_THUMB: i32 = 3i32
+pub const CMD_LOAD_FULL: i32 = 4i32
+pub const CMD_LOAD_EDIT_SOURCE: i32 = 5i32
+pub const CMD_TRASH_ITEMS: i32 = 6i32
+pub const CMD_DELETE_ITEMS: i32 = 7i32
+pub const CMD_SHARE_ITEMS: i32 = 8i32
+pub const CMD_SAVE_EDITED: i32 = 9i32
+pub const CMD_VIDEO_OPEN: i32 = 10i32
+pub const CMD_VIDEO_PLAY_PAUSE: i32 = 11i32
+pub const CMD_VIDEO_SEEK: i32 = 12i32
+pub const CMD_VIDEO_CLOSE: i32 = 13i32
+
+// Action result op codes
+pub const OP_TRASH: u8 = 1u8
+pub const OP_RESTORE: u8 = 2u8
+pub const OP_DELETE: u8 = 3u8
+pub const OP_SAVE_EDITED: u8 = 4u8
+
+pub const MAX_PROTOCOL_ITEMS: u32 = 100_000u32
+pub const MAX_PROTOCOL_IMAGE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+pub struct ActionResult {
+    pub op_code: u8
+    pub ok: bool
+    pub ids: Vec<u64>
+    pub message: str
+}
+
+pub struct VideoStateMsg {
+    pub playing: bool
+    pub pos_ms: u64
+    pub dur_ms: u64
+}
+
+pub struct RawImagePayload {
+    pub id: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct RgbaImagePayload {
+    pub id: u64
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+}
+
+priv fn read_str_u16(data: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos + 2u64 > data.len() { return .None }
+    let slen = std.bytes.load_u16_le(data, pos).to_u64()
+    let start = pos + 2u64
+    if start + slen > data.len() { return .None }
+    let text = try { std.text.from_utf8_slice(data[start..start + slen])? } catch { std.Malformed { .. } => "" }
+    .Some((text, start + slen))
+}
+
+priv fn push_str_u16(mut buf: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    let len = if raw.len() > 65535u64 { 65535u64 } else { raw.len() }
+    buf.push_u16_le(len.to_u16())
+    buf.push_bytes(raw[0..len])
+}
+
+pub fn decode_permission(data: [u8]) -> Option<bool> {
+    if data.len() < 1u64 { return .None }
+    .Some(data[0] != 0u8)
+}
+
+pub fn decode_media_list(data: [u8]) -> Option<Vec<MediaItem>> {
+    if data.len() < 4u64 { return .None }
+    let count = std.bytes.load_u32_le(data, 0u64)
+    if count > MAX_PROTOCOL_ITEMS { return .None }
+    let pos: u64 = 4u64
+    let items: Vec<MediaItem> = Vec.with_capacity<MediaItem>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        // Fixed header: 8 + 1 + 4 + 4 + 8 + 8 + 8 + 1 = 42 bytes
+        if pos + 42u64 > data.len() { return .None }
+        let id = std.bytes.load_u64_le(data, pos)
+        let kind_byte = data[pos + 8u64]
+        let width = std.bytes.load_u32_le(data, pos + 9u64)
+        let height = std.bytes.load_u32_le(data, pos + 13u64)
+        let size_bytes = std.bytes.load_u64_le(data, pos + 17u64)
+        let date_sec = std.bytes.load_i64_le(data, pos + 25u64)
+        let duration_ms = std.bytes.load_u64_le(data, pos + 33u64)
+        let trashed = data[pos + 41u64] != 0u8
+        pos += 42u64
+        let .Some((name, p1)) = read_str_u16(data, pos) else { return .None }
+        pos = p1
+        let .Some((album, p2)) = read_str_u16(data, pos) else { return .None }
+        pos = p2
+        let .Some((mime, p3)) = read_str_u16(data, pos) else { return .None }
+        pos = p3
+        let kind: MediaKind = if kind_byte == 1u8 { .Video } else { .Photo }
+        items.push(MediaItem {
+            id,
+            kind,
+            width,
+            height,
+            size_bytes,
+            date_sec,
+            duration_ms,
+            trashed,
+            name,
+            album,
+            mime,
+        })
+    }
+    .Some(items)
+}
+
+pub fn encode_media_list(items: [MediaItem]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(items.len().to_u32())
+    for i in 0..items.len() {
+        let it = items[i]
+        b.push_u64_le(it.id)
+        b.push_byte(if it.kind == MediaKind.Video { 1u8 } else { 0u8 })
+        b.push_u32_le(it.width)
+        b.push_u32_le(it.height)
+        b.push_u64_le(it.size_bytes)
+        b.push_u64_le(it.date_sec.to_u64())
+        b.push_u64_le(it.duration_ms)
+        b.push_byte(if it.trashed { 1u8 } else { 0u8 })
+        push_str_u16(mut b, it.name)
+        push_str_u16(mut b, it.album)
+        push_str_u16(mut b, it.mime)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_raw_image_payload(data: [u8]) -> Option<RawImagePayload> {
+    if data.len() < 9u64 { return .None }
+    let id = std.bytes.load_u64_le(data, 0u64)
+    let raw_len = data.len() - 8u64
+    if raw_len > MAX_PROTOCOL_IMAGE_BYTES { return .None }
+    .Some(RawImagePayload { id, bytes: data[8..data.len()].to_vec() })
+}
+
+pub fn decode_rgba_image_payload(data: [u8]) -> Option<RgbaImagePayload> {
+    if data.len() < 16u64 { return .None }
+    let id = std.bytes.load_u64_le(data, 0u64)
+    let w = std.bytes.load_u32_le(data, 8u64)
+    let h = std.bytes.load_u32_le(data, 12u64)
+    if w == 0u32 || h == 0u32 || w > 8192u32 || h > 8192u32 { return .None }
+    let expected = w.to_u64() * h.to_u64() * 4u64
+    if expected > MAX_PROTOCOL_IMAGE_BYTES { return .None }
+    if data.len() - 16u64 != expected { return .None }
+    .Some(RgbaImagePayload { id, w, h, pixels: data[16..data.len()].to_vec() })
+}
+
+pub fn decode_action_result(data: [u8]) -> Option<ActionResult> {
+    if data.len() < 6u64 { return .None }
+    let op_code = data[0]
+    let ok = data[1] != 0u8
+    let count = std.bytes.load_u32_le(data, 2u64)
+    if count > MAX_PROTOCOL_ITEMS { return .None }
+    let pos: u64 = 6u64
+    let ids_bytes = count.to_u64() * 8u64
+    if pos + ids_bytes > data.len() { return .None }
+    let ids: Vec<u64> = Vec.with_capacity<u64>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        ids.push(std.bytes.load_u64_le(data, pos))
+        pos += 8u64
+    }
+    let .Some((message, _)) = read_str_u16(data, pos) else { return .None }
+    .Some(ActionResult { op_code, ok, ids, message })
+}
+
+pub fn decode_video_state(data: [u8]) -> Option<VideoStateMsg> {
+    if data.len() < 17u64 { return .None }
+    let playing = data[0] != 0u8
+    let pos_ms = std.bytes.load_u64_le(data, 1u64)
+    let dur_ms = std.bytes.load_u64_le(data, 9u64)
+    .Some(VideoStateMsg { playing, pos_ms, dur_ms })
+}
+
+// Blood -> Java encoders
+pub fn encode_load_req(item_id: u64, size_px: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_u64_le(item_id)
+    b.push_u32_le(size_px)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_id_only(item_id: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(item_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_trash_cmd(ids: [u64], to_trash: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(5u64 + ids.len() * 8u64)
+    b.push_byte(if to_trash { 1u8 } else { 0u8 })
+    b.push_u32_le(ids.len().to_u32())
+    for i in 0..ids.len() {
+        b.push_u64_le(ids[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_ids_cmd(ids: [u64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64 + ids.len() * 8u64)
+    b.push_u32_le(ids.len().to_u32())
+    for i in 0..ids.len() {
+        b.push_u64_le(ids[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_save_edited(item_id: u64, name: str, jpeg_bytes: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(10u64 + name.len() + jpeg_bytes.len())
+    b.push_u64_le(item_id)
+    push_str_u16(mut b, name)
+    b.push_bytes(jpeg_bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_video_play_pause(playing: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(if playing { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_command(cmd: OutCommand) -> (i32, Vec<u8>) {
+    match cmd {
+        .RequestPermission => (CMD_REQUEST_PERMISSION, [])
+        .RefreshMedia => (CMD_REFRESH_MEDIA, [])
+        .LoadThumb { item_id, size_px } => (CMD_LOAD_THUMB, encode_load_req(item_id, size_px))
+        .LoadFull { item_id, max_dim } => (CMD_LOAD_FULL, encode_load_req(item_id, max_dim))
+        .LoadEditSource { item_id } => (CMD_LOAD_EDIT_SOURCE, encode_id_only(item_id))
+        .TrashItems { ids, to_trash } => (CMD_TRASH_ITEMS, encode_trash_cmd(ids.view_of(), to_trash))
+        .DeleteItems { ids } => (CMD_DELETE_ITEMS, encode_ids_cmd(ids.view_of()))
+        .ShareItems { ids } => (CMD_SHARE_ITEMS, encode_ids_cmd(ids.view_of()))
+        .SaveEdited { item_id, jpeg_bytes, name } => (CMD_SAVE_EDITED, encode_save_edited(item_id, name, jpeg_bytes.view_of()))
+        .VideoOpen { item_id } => (CMD_VIDEO_OPEN, encode_id_only(item_id))
+        .VideoPlayPause { playing } => (CMD_VIDEO_PLAY_PAUSE, encode_video_play_pause(playing))
+        .VideoSeek { pos_ms } => (CMD_VIDEO_SEEK, encode_id_only(pos_ms))
+        .VideoClose => (CMD_VIDEO_CLOSE, [])
+    }
+}

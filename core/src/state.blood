@@ -1,0 +1,821 @@
+/// Pure state transitions, filtering, sorting, selection, viewer, editor, and back navigation.
+namespace bloodframe_core
+
+pub fn AppState.wants_back(s: AppState) -> bool {
+    if s.confirm != ConfirmAction.None { return true }
+    match s.screen {
+        .Editor { .. } => true
+        .Viewer { .. } => true
+        .Grid => s.selecting || (s.tab == Tab.Albums && s.active_album is .Some(_))
+    }
+}
+
+pub fn AppState.find_item(s: AppState, item_id: u64) -> Option<MediaItem> {
+    if s.item_index.get_cloned(item_id) is .Some(idx) && idx < s.items.len() && s.items[idx].id == item_id {
+        return .Some(s.items[idx].clone())
+    }
+    for i in 0..s.items.len() {
+        if s.items[i].id == item_id {
+            return .Some(s.items[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn AppState.trash_count(s: AppState) -> u64 {
+    s.cached_trash_count
+}
+
+pub fn AppState.album_count_at(s: AppState, idx: u64) -> u64 {
+    if idx < s.album_counts.len() { s.album_counts[idx] } else { 0u64 }
+}
+
+pub fn AppState.album_cover_id_at(s: AppState, idx: u64) -> Option<u64> {
+    if idx < s.album_covers.len() && s.album_covers[idx] != 0u64 {
+        .Some(s.album_covers[idx])
+    } else {
+        .None
+    }
+}
+
+pub fn AppState.album_count(s: AppState, album: str) -> u64 {
+    for i in 0..s.albums.len() {
+        if s.albums[i] == album {
+            return s.album_count_at(i)
+        }
+    }
+    0u64
+}
+
+pub fn AppState.album_cover_id(s: AppState, album: str) -> Option<u64> {
+    for i in 0..s.albums.len() {
+        if s.albums[i] == album {
+            return s.album_cover_id_at(i)
+        }
+    }
+    .None
+}
+
+pub fn rebuild_albums(mut s: AppState) {
+    let idx_map: Map<str, u64> = Map.new<str, u64>()
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    let covers: Vec<u64> = []
+    let cover_dates: Vec<i64> = []
+    let trash_n: u64 = 0u64
+
+    let item_idx: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..s.items.len() {
+        let it = s.items[i]
+        item_idx.insert(it.id, i)
+        if it.trashed {
+            trash_n += 1u64
+            continue
+        }
+        let alb = it.album
+        if alb.is_empty() { continue }
+        match idx_map.get_cloned(alb) {
+            .Some(pos) => {
+                counts[pos] += 1u64
+                if it.date_sec >= cover_dates[pos] {
+                    cover_dates[pos] = it.date_sec
+                    covers[pos] = it.id
+                }
+            }
+            .None => {
+                let pos = names.len()
+                idx_map.insert(alb.clone(), pos)
+                names.push(alb.clone())
+                counts.push(1u64)
+                covers.push(it.id)
+                cover_dates.push(it.date_sec)
+            }
+        }
+    }
+    s.item_index = move item_idx
+    s.cached_trash_count = trash_n
+
+    // Sort album indices ascending by name (typically < 100 albums).
+    let n = names.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    for i in 1..n {
+        let key = order[i]
+        let j = i
+        while j > 0u64 && names[order[j - 1u64]] > names[key] {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+    }
+    let out_names: Vec<str> = Vec.with_capacity<str>(n)
+    let out_counts: Vec<u64> = Vec.with_capacity<u64>(n)
+    let out_covers: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let k = order[i]
+        out_names.push(names[k].clone())
+        out_counts.push(counts[k])
+        out_covers.push(covers[k])
+    }
+    s.albums = move out_names
+    s.album_counts = move out_counts
+    s.album_covers = move out_covers
+    if s.active_album is .Some(idx) {
+        if idx.to_u64() >= s.albums.len() {
+            s.active_album = .None
+        }
+    }
+}
+
+priv fn idx_before(items: [MediaItem], ai: u64, bi: u64, order: SortOrder, lower_names: [str]) -> bool {
+    let a = items[ai]
+    let b = items[bi]
+    match order {
+        .DateDesc => if a.date_sec != b.date_sec { a.date_sec > b.date_sec } else { a.id > b.id }
+        .DateAsc => if a.date_sec != b.date_sec { a.date_sec < b.date_sec } else { a.id < b.id }
+        .NameAsc => {
+            let la = lower_names[ai]
+            let lb = lower_names[bi]
+            if la != lb { la < lb } else { a.id < b.id }
+        }
+        .SizeDesc => if a.size_bytes != b.size_bytes { a.size_bytes > b.size_bytes } else { a.id > b.id }
+    }
+}
+
+/// Bottom-up O(N log N) merge sort over item indices in-place — zero MediaItem/str clones during comparisons.
+priv fn merge_sort_indices(items: [MediaItem], mut arr: Vec<u64>, order: SortOrder) {
+    let n = arr.len()
+    if n <= 1u64 { return }
+    let lower_names: Vec<str> = []
+    if order == SortOrder.NameAsc {
+        lower_names = Vec.with_capacity<str>(items.len())
+        for i in 0..items.len() {
+            lower_names.push(std.text.ascii_lower_str(items[i].name))
+        }
+    }
+    let tmp: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid = left + width
+            if mid > n { mid = n }
+            let right = left + width * 2u64
+            if right > n { right = n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if !idx_before(items, arr[j], arr[i], order, lower_names.view_of()) {
+                    tmp[k] = arr[i]
+                    i += 1u64
+                } else {
+                    tmp[k] = arr[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid {
+                tmp[k] = arr[i]
+                i += 1u64
+                k += 1u64
+            }
+            while j < right {
+                tmp[k] = arr[j]
+                j += 1u64
+                k += 1u64
+            }
+            for p in left..right {
+                arr[p] = tmp[p]
+            }
+            left += width * 2u64
+        }
+        width *= 2u64
+    }
+}
+
+pub fn rebuild_visible_cache(mut s: AppState) {
+    let out: Vec<u64> = Vec.with_capacity<u64>(s.items.len())
+    let active_album_name: Option<str> = match s.active_album {
+        .Some(idx) => if idx.to_u64() < s.albums.len() { .Some(s.albums[idx.to_u64()].clone()) } else { .None }
+        .None => .None
+    }
+    for i in 0..s.items.len() {
+        let it = s.items[i]
+        let keep: bool = match s.tab {
+            .All => !it.trashed
+            .Photos => !it.trashed && it.kind == MediaKind.Photo
+            .Videos => !it.trashed && it.kind == MediaKind.Video
+            .Trash => it.trashed
+            .Albums => {
+                if it.trashed {
+                    false
+                } else {
+                    match active_album_name {
+                        .Some(name) => it.album == name
+                        .None => false
+                    }
+                }
+            }
+        }
+        if keep {
+            out.push(i)
+        }
+    }
+    merge_sort_indices(s.items.view_of(), mut out, s.sort)
+    s.visible_indices = move out
+    s.grid_last_touch_first = std.u64.MAX
+    s.grid_last_touch_end = 0u64
+}
+
+pub fn AppState.visible_items(s: AppState) -> Vec<MediaItem> {
+    let out: Vec<MediaItem> = Vec.with_capacity<MediaItem>(s.visible_indices.len())
+    for i in 0..s.visible_indices.len() {
+        let idx = s.visible_indices[i]
+        if idx < s.items.len() {
+            out.push(s.items[idx].clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.visible_ids(s: AppState) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity<u64>(s.visible_indices.len())
+    for i in 0..s.visible_indices.len() {
+        let idx = s.visible_indices[i]
+        if idx < s.items.len() {
+            ids.push(s.items[idx].id)
+        }
+    }
+    ids
+}
+
+pub fn AppState.selected_ids_vec(s: AppState) -> Vec<u64> {
+    let v = s.selected.items_view()
+    let out: Vec<u64> = Vec.with_capacity<u64>(v.len())
+    for i in 0..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+pub fn AppState.set_toast(mut s: AppState, msg: str, duration_ms: u64) {
+    s.toast = .Some(msg.clone())
+    s.toast_until_ns = s.now_ns + duration_ms * 1_000_000u64
+    s.dirty_ui = true
+}
+
+pub fn AppState.tick_toast(mut s: AppState, now_ns: u64) {
+    s.now_ns = now_ns
+    if s.toast is .Some(_) && s.toast_until_ns > 0u64 && now_ns >= s.toast_until_ns {
+        s.toast = .None
+        s.toast_until_ns = 0u64
+        s.dirty_ui = true
+    }
+}
+
+priv fn close_viewer_video_if_needed(mut s: AppState) {
+    if s.video_playing {
+        s.video_playing = false
+    }
+    s.pending_cmds.push(OutCommand.VideoClose)
+}
+
+priv fn open_item_in_viewer(mut s: AppState, item_id: u64) {
+    let .Some(item) = s.find_item(item_id) else { return }
+    s.screen = .Viewer { item_id }
+    s.viewer_chrome = true
+    s.viewer_info = false
+    s.viewer_zoom = 1.0
+    s.viewer_pan_x = 0.0
+    s.viewer_pan_y = 0.0
+    s.video_playing = false
+    s.video_pos_ms = 0u64
+    s.video_dur_ms = item.duration_ms
+    if item.kind == MediaKind.Video {
+        s.pending_cmds.push(OutCommand.VideoOpen { item_id })
+        s.video_playing = true
+    } else {
+        s.pending_cmds.push(OutCommand.VideoClose)
+        if s.requested_full != item_id {
+            let max_dim = if s.viewport_w * s.scale > 1600.0 { 1600u32 } else { 1280u32 }
+            s.requested_full = item_id
+            s.pending_cmds.push(OutCommand.LoadFull { item_id, max_dim })
+        }
+    }
+    s.dirty_ui = true
+}
+
+priv fn step_viewer(mut s: AppState, delta: i32) {
+    let .Viewer { item_id } = s.screen else { return }
+    let vis_len = s.visible_indices.len()
+    if vis_len == 0u64 { return }
+    let idx: Option<u64> = .None
+    for i in 0..vis_len {
+        let ii = s.visible_indices[i]
+        if ii < s.items.len() && s.items[ii].id == item_id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(cur) = idx else { return }
+    let next_i: u64 = if delta < 0i32 {
+        if cur == 0u64 { return }
+        cur - 1u64
+    } else {
+        if cur + 1u64 >= vis_len { return }
+        cur + 1u64
+    }
+    let target_ii = s.visible_indices[next_i]
+    if target_ii < s.items.len() {
+        open_item_in_viewer(mut s, s.items[target_ii].id)
+    }
+}
+
+priv fn enter_editor(mut s: AppState, item_id: u64) {
+    let .Some(item) = s.find_item(item_id) else { return }
+    if item.kind != MediaKind.Photo { return }
+    s.pending_cmds.push(OutCommand.VideoClose)
+    s.screen = .Editor { item_id }
+    s.edit_tool = .Adjust
+    s.edit_params = EditParams {}
+    s.edit_dirty = false
+    s.edit_saving = false
+    s.edit_preview_dirty = false
+    if s.edit_source is .Some(_) {
+        s.edit_source = .None
+    }
+    s.edit_proxy = .None
+    s.pending_cmds.push(OutCommand.LoadEditSource { item_id })
+    s.dirty_ui = true
+}
+
+priv fn mark_edit_changed(mut s: AppState) {
+    s.edit_dirty = !EditParams.is_identity(s.edit_params)
+    s.edit_preview_dirty = true
+    s.dirty_ui = true
+}
+
+priv fn clamp_adj(val: i32) -> i32 {
+    if val < -100i32 { -100i32 } else if val > 100i32 { 100i32 } else { val }
+}
+
+priv fn edited_filename(orig: str) -> str {
+    let base = orig
+    if orig.ends_with(".jpg") || orig.ends_with(".JPG") {
+        base = orig[0..orig.len() - 4u64]
+    } else if orig.ends_with(".jpeg") || orig.ends_with(".JPEG") || orig.ends_with(".webp") || orig.ends_with(".WEBP") {
+        base = orig[0..orig.len() - 5u64]
+    } else if orig.ends_with(".png") || orig.ends_with(".PNG") {
+        base = orig[0..orig.len() - 4u64]
+    }
+    "${base}_edit.jpg"
+}
+
+priv fn execute_confirm(mut s: AppState) {
+    let action = s.confirm
+    s.confirm = .None
+    match action {
+        .None => {}
+        .DeleteSelected => {
+            let ids = s.selected_ids_vec()
+            if !ids.is_empty() {
+                s.pending_cmds.push(OutCommand.DeleteItems { ids })
+            }
+        }
+        .DeleteSingle { item_id } => {
+            s.pending_cmds.push(OutCommand.DeleteItems { ids: [item_id] })
+        }
+        .EmptyTrash => {
+            let ids: Vec<u64> = []
+            for i in 0..s.items.len() {
+                if s.items[i].trashed { ids.push(s.items[i].id) }
+            }
+            if !ids.is_empty() {
+                s.pending_cmds.push(OutCommand.DeleteItems { ids })
+            }
+        }
+    }
+    s.dirty_ui = true
+}
+
+pub fn handle_back(mut s: AppState) -> bool {
+    if s.confirm != ConfirmAction.None {
+        s.confirm = .None
+        s.dirty_ui = true
+        return true
+    }
+    match s.screen {
+        .Editor { item_id } => {
+            s.edit_source = .None
+            s.edit_proxy = .None
+            s.edit_preview_dirty = false
+            let _ = s.textures.remove(.EditorPreview)
+            s.screen = .Viewer { item_id }
+            s.dirty_ui = true
+            true
+        }
+        .Viewer { .. } => {
+            close_viewer_video_if_needed(mut s)
+            s.screen = .Grid
+            s.viewer_info = false
+            s.viewer_zoom = 1.0
+            s.viewer_pan_x = 0.0
+            s.viewer_pan_y = 0.0
+            s.dirty_ui = true
+            true
+        }
+        .Grid => {
+            if s.selecting {
+                s.selecting = false
+                s.selected = Set.new<u64>()
+                s.dirty_ui = true
+                return true
+            }
+            if s.tab == Tab.Albums && s.active_album is .Some(_) {
+                s.active_album = .None
+                rebuild_visible_cache(mut s)
+                s.dirty_ui = true
+                return true
+            }
+            false
+        }
+    }
+}
+
+pub fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .SelectTab { tab } => {
+            s.tab = tab
+            s.active_album = .None
+            s.selecting = false
+            s.selected = Set.new<u64>()
+            rebuild_visible_cache(mut s)
+            s.dirty_ui = true
+        }
+        .SelectAlbum { idx } => {
+            if idx.to_u64() < s.albums.len() {
+                s.active_album = .Some(idx)
+                s.selecting = false
+                s.selected = Set.new<u64>()
+                rebuild_visible_cache(mut s)
+                s.dirty_ui = true
+            }
+        }
+        .ClearAlbum => {
+            s.active_album = .None
+            s.selecting = false
+            s.selected = Set.new<u64>()
+            rebuild_visible_cache(mut s)
+            s.dirty_ui = true
+        }
+        .ToggleGridCols => {
+            s.grid_cols = if s.grid_cols == 3u8 { 4u8 } else { 3u8 }
+            s.grid_last_touch_first = std.u64.MAX
+            s.grid_last_touch_end = 0u64
+            s.dirty_ui = true
+        }
+        .CycleSort => {
+            s.sort = match s.sort {
+                .DateDesc => .DateAsc
+                .DateAsc => .NameAsc
+                .NameAsc => .SizeDesc
+                .SizeDesc => .DateDesc
+            }
+            rebuild_visible_cache(mut s)
+            s.dirty_ui = true
+        }
+        .OpenItem { item_id } => {
+            if s.selecting {
+                if s.selected.contains(item_id) {
+                    let _ = s.selected.remove(item_id)
+                } else {
+                    let _ = s.selected.insert(item_id)
+                }
+                s.dirty_ui = true
+            } else {
+                open_item_in_viewer(mut s, item_id)
+            }
+        }
+        .ToggleSelectMode => {
+            s.selecting = !s.selecting
+            if !s.selecting {
+                s.selected = Set.new<u64>()
+            }
+            s.dirty_ui = true
+        }
+        .ToggleSelectItem { item_id } => {
+            if !s.selecting { s.selecting = true }
+            if s.selected.contains(item_id) {
+                let _ = s.selected.remove(item_id)
+            } else {
+                let _ = s.selected.insert(item_id)
+            }
+            s.dirty_ui = true
+        }
+        .SelectAllVisible => {
+            let ids = s.visible_ids()
+            s.selecting = true
+            for i in 0..ids.len() {
+                let _ = s.selected.insert(ids[i])
+            }
+            s.dirty_ui = true
+        }
+        .ClearSelection => {
+            s.selected = Set.new<u64>()
+            s.selecting = false
+            s.dirty_ui = true
+        }
+        .RequestTrashSelected => {
+            let ids = s.selected_ids_vec()
+            if !ids.is_empty() {
+                s.pending_cmds.push(OutCommand.TrashItems { ids, to_trash: true })
+            }
+        }
+        .RequestRestoreSelected => {
+            let ids = s.selected_ids_vec()
+            if !ids.is_empty() {
+                s.pending_cmds.push(OutCommand.TrashItems { ids, to_trash: false })
+            }
+        }
+        .RequestDeleteSelected => {
+            if s.selected.len() > 0u64 {
+                s.confirm = .DeleteSelected
+                s.dirty_ui = true
+            }
+        }
+        .RequestEmptyTrash => {
+            if s.trash_count() > 0u64 {
+                s.confirm = .EmptyTrash
+                s.dirty_ui = true
+            }
+        }
+        .ConfirmYes => execute_confirm(mut s)
+        .ConfirmCancel => {
+            s.confirm = .None
+            s.dirty_ui = true
+        }
+        .ShareSelected => {
+            let ids = s.selected_ids_vec()
+            if !ids.is_empty() {
+                s.pending_cmds.push(OutCommand.ShareItems { ids })
+            }
+        }
+        .ViewerToggleChrome => {
+            s.viewer_chrome = !s.viewer_chrome
+            s.dirty_ui = true
+        }
+        .ViewerPrev => step_viewer(mut s, -1i32)
+        .ViewerNext => step_viewer(mut s, 1i32)
+        .ViewerResetZoom => {
+            s.viewer_zoom = 1.0
+            s.viewer_pan_x = 0.0
+            s.viewer_pan_y = 0.0
+            s.dirty_ui = true
+        }
+        .ViewerToggleInfo => {
+            s.viewer_info = !s.viewer_info
+            s.dirty_ui = true
+        }
+        .ViewerTrash => {
+            if s.screen is .Viewer { item_id } {
+                s.pending_cmds.push(OutCommand.TrashItems { ids: [item_id], to_trash: true })
+            }
+        }
+        .ViewerRestore => {
+            if s.screen is .Viewer { item_id } {
+                s.pending_cmds.push(OutCommand.TrashItems { ids: [item_id], to_trash: false })
+            }
+        }
+        .ViewerDelete => {
+            if s.screen is .Viewer { item_id } {
+                s.confirm = .DeleteSingle { item_id }
+                s.dirty_ui = true
+            }
+        }
+        .ViewerShare => {
+            if s.screen is .Viewer { item_id } {
+                s.pending_cmds.push(OutCommand.ShareItems { ids: [item_id] })
+            }
+        }
+        .ViewerToggleVideo => {
+            s.video_playing = !s.video_playing
+            s.pending_cmds.push(OutCommand.VideoPlayPause { playing: s.video_playing })
+            s.dirty_ui = true
+        }
+        .OpenEditor { item_id } => enter_editor(mut s, item_id)
+        .EditorSelectTool { tool } => {
+            s.edit_tool = tool
+            s.dirty_ui = true
+        }
+        .EditorRotateCw => {
+            s.edit_params.rotate_steps = (s.edit_params.rotate_steps + 1u8) % 4u8
+            mark_edit_changed(mut s)
+        }
+        .EditorRotateCcw => {
+            s.edit_params.rotate_steps = (s.edit_params.rotate_steps + 3u8) % 4u8
+            mark_edit_changed(mut s)
+        }
+        .EditorFlipH => {
+            s.edit_params.flip_h = !s.edit_params.flip_h
+            mark_edit_changed(mut s)
+        }
+        .EditorFlipV => {
+            s.edit_params.flip_v = !s.edit_params.flip_v
+            mark_edit_changed(mut s)
+        }
+        .EditorSetCrop { crop } => {
+            s.edit_params.crop = crop
+            mark_edit_changed(mut s)
+        }
+        .EditorSetFilter { filter } => {
+            s.edit_params.filter = filter
+            mark_edit_changed(mut s)
+        }
+        .EditorSetBrightness { val } => {
+            s.edit_params.brightness = clamp_adj(val)
+            mark_edit_changed(mut s)
+        }
+        .EditorSetContrast { val } => {
+            s.edit_params.contrast = clamp_adj(val)
+            mark_edit_changed(mut s)
+        }
+        .EditorSetSaturation { val } => {
+            s.edit_params.saturation = clamp_adj(val)
+            mark_edit_changed(mut s)
+        }
+        .EditorSetWarmth { val } => {
+            s.edit_params.warmth = clamp_adj(val)
+            mark_edit_changed(mut s)
+        }
+        .EditorReset => {
+            s.edit_params = EditParams {}
+            mark_edit_changed(mut s)
+        }
+        .EditorSave => {
+            if s.edit_saving { return move cmds }
+            if s.screen is .Editor { item_id } {
+                let .Some(src) = s.edit_source else {
+                    s.set_toast("Cargando imagen original…", 2000u64)
+                    return move cmds
+                }
+                s.edit_saving = true
+                let edited = render_edited(src, s.edit_params)
+                match encode_jpeg(edited, 92u32) {
+                    .Ok(jpeg_bytes) => {
+                        let out_name = match s.find_item(item_id) {
+                            .Some(it) => edited_filename(it.name)
+                            .None => "bloodframe_edit.jpg"
+                        }
+                        s.pending_cmds.push(OutCommand.SaveEdited { item_id, jpeg_bytes, name: out_name })
+                    }
+                    .Err(_) => {
+                        s.edit_saving = false
+                        s.set_toast("Error al codificar JPEG", 2500u64)
+                    }
+                }
+                s.dirty_ui = true
+            }
+        }
+        .EditorCancel => {
+            let _ = handle_back(mut s)
+        }
+        .RequestPermission => {
+            s.pending_cmds.push(OutCommand.RequestPermission)
+        }
+        .Refresh => {
+            s.loading = true
+            s.pending_cmds.push(OutCommand.RefreshMedia)
+            s.dirty_ui = true
+        }
+        .DismissToast => {
+            s.toast = .None
+            s.toast_until_ns = 0u64
+            s.dirty_ui = true
+        }
+        .BackPressed => {
+            let _ = handle_back(mut s)
+        }
+    }
+    move cmds
+}
+
+pub fn on_pinch(mut s: AppState, ratio: f32, dx_dp: f32, dy_dp: f32) {
+    if !(s.screen is .Viewer { .. }) { return }
+    let next_zoom = s.viewer_zoom * (if ratio > 0.0 && std.f32.is_finite(ratio) { ratio } else { 1.0 })
+    if next_zoom < 1.0 { next_zoom = 1.0 }
+    if next_zoom > 5.0 { next_zoom = 5.0 }
+    s.viewer_zoom = next_zoom
+    if next_zoom <= 1.02 {
+        s.viewer_pan_x = 0.0
+        s.viewer_pan_y = 0.0
+    } else {
+        let max_pan_x = s.viewport_w * (next_zoom - 1.0) * 0.5
+        let max_pan_y = s.viewport_h * (next_zoom - 1.0) * 0.5
+        s.viewer_pan_x = std.num.clamp<f32>(s.viewer_pan_x + dx_dp, -max_pan_x, max_pan_x)
+        s.viewer_pan_y = std.num.clamp<f32>(s.viewer_pan_y + dy_dp, -max_pan_y, max_pan_y)
+    }
+    s.dirty_ui = true
+}
+
+pub fn apply_action_result(mut s: AppState, res: ActionResult) {
+    if res.op_code == OP_SAVE_EDITED {
+        s.edit_saving = false
+        if res.ok {
+            s.set_toast("Copia guardada", 2200u64)
+            if s.screen is .Editor { item_id } {
+                s.edit_source = .None
+                s.edit_proxy = .None
+                s.edit_preview_dirty = false
+                let _ = s.textures.remove(.EditorPreview)
+                s.screen = .Viewer { item_id }
+            }
+            s.pending_cmds.push(OutCommand.RefreshMedia)
+        } else {
+            let msg = if res.message.is_empty() { "No se pudo guardar" } else { res.message }
+            s.set_toast(msg, 2800u64)
+        }
+        s.dirty_ui = true
+        return
+    }
+    if !res.ok {
+        let msg = if res.message.is_empty() { "Operación cancelada" } else { res.message }
+        s.set_toast(msg, 2200u64)
+        s.dirty_ui = true
+        return
+    }
+    let id_set: Set<u64> = Set.new<u64>()
+    for i in 0..res.ids.len() {
+        let _ = id_set.insert(res.ids[i])
+    }
+    if res.op_code == OP_TRASH || res.op_code == OP_RESTORE {
+        let to_trash = res.op_code == OP_TRASH
+        for i in 0..s.items.len() {
+            if id_set.contains(s.items[i].id) {
+                s.items[i].trashed = to_trash
+            }
+        }
+        if s.screen is .Viewer { item_id } && id_set.contains(item_id) {
+            close_viewer_video_if_needed(mut s)
+            s.screen = .Grid
+        }
+        s.selecting = false
+        s.selected = Set.new<u64>()
+        rebuild_albums(mut s)
+        rebuild_visible_cache(mut s)
+        s.set_toast(if to_trash { "Movido a la papelera" } else { "Restaurado" }, 2000u64)
+        s.pending_cmds.push(OutCommand.RefreshMedia)
+    } else if res.op_code == OP_DELETE {
+        let keep: Vec<MediaItem> = []
+        for i in 0..s.items.len() {
+            if id_set.contains(s.items[i].id) {
+                s.textures.remove_item(s.items[i].id)
+                let _ = s.requested_thumbs.remove(s.items[i].id)
+                let _ = s.in_flight_thumbs.remove(s.items[i].id)
+            } else {
+                keep.push(s.items[i].clone())
+            }
+        }
+        s.items = move keep
+        if s.screen is .Viewer { item_id } && id_set.contains(item_id) {
+            close_viewer_video_if_needed(mut s)
+            s.screen = .Grid
+        }
+        s.selecting = false
+        s.selected = Set.new<u64>()
+        rebuild_albums(mut s)
+        rebuild_visible_cache(mut s)
+        s.set_toast("Eliminado definitivamente", 2000u64)
+        s.pending_cmds.push(OutCommand.RefreshMedia)
+    }
+    s.dirty_ui = true
+}
+
+pub fn set_editor_source(mut s: AppState, move img: image.Image) {
+    let proxy = try { downscale_fit(clone_image(img), EDITOR_PROXY_MAX_EDGE)? }
+    catch { _ => clone_image(img) }
+    s.edit_source = .Some(move img)
+    s.edit_proxy = .Some(move proxy)
+    s.edit_preview_dirty = true
+    s.dirty_ui = true
+}
+
+pub fn apply_media_list(mut s: AppState, move items: Vec<MediaItem>) {
+    s.items = move items
+    s.loading = false
+    rebuild_albums(mut s)
+    rebuild_visible_cache(mut s)
+    // Prune stale selections and drop missing item textures.
+    let next_sel: Set<u64> = Set.new<u64>()
+    let cur_sel = s.selected.items_view()
+    for i in 0..cur_sel.len() {
+        if s.item_index.contains(cur_sel[i]) {
+            let _ = next_sel.insert(cur_sel[i])
+        }
+    }
+    s.selected = move next_sel
+    if s.selected.len() == 0u64 {
+        s.selecting = false
+    }
+    s.dirty_ui = true
+}

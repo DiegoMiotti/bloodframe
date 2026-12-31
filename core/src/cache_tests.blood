@@ -1,0 +1,41 @@
+namespace bloodframe_core
+
+test "texture pool evicts least recently used entry under byte budget" {
+    let pool = TexturePool.new(32u64 * 1024u64, 16u64)
+    // Each 64x64 RGBA8 texture is 16384 bytes (16 KiB).
+    pool.put(.Thumb { id: 1u64 }, ui.ImageId { raw: 1u32 }, 64u32, 64u32, .None)
+    pool.put(.Thumb { id: 2u64 }, ui.ImageId { raw: 2u32 }, 64u32, 64u32, .None)
+    assert pool.len() == 2u64
+    assert pool.used_bytes == 32u64 * 1024u64
+
+    // Touch item 1 so item 2 becomes LRU.
+    assert pool.get_id(.Thumb { id: 1u64 }) is .Some(_)
+
+    // Adding item 3 must evict item 2 and queue image_id 2 for release.
+    pool.put(.Thumb { id: 3u64 }, ui.ImageId { raw: 3u32 }, 64u32, 64u32, .None)
+    assert pool.len() == 2u64
+    assert pool.peek(.Thumb { id: 2u64 }).is_none()
+    assert pool.peek(.Thumb { id: 1u64 }) is .Some(_)
+    assert pool.peek(.Thumb { id: 3u64 }) is .Some(_)
+
+    let releases = pool.drain_releases()
+    assert releases.len() == 1u64
+    assert releases[0].raw == 2u32
+    assert pool.drain_releases().len() == 0u64
+
+    let evicted = pool.drain_evicted_thumbs()
+    assert evicted.len() == 1u64
+    assert evicted[0] == 2u64
+    assert pool.drain_evicted_thumbs().len() == 0u64
+}
+
+test "texture pool remove_item clears both thumb and full slots" {
+    let pool = TexturePool.default()
+    pool.put(.Thumb { id: 9u64 }, ui.ImageId { raw: 10u32 }, 32u32, 32u32, .None)
+    pool.put(.Full { id: 9u64 }, ui.ImageId { raw: 11u32 }, 64u32, 64u32, .None)
+    pool.remove_item(9u64)
+    assert pool.len() == 0u64
+    assert pool.used_bytes == 0u64
+    let rel = pool.drain_releases()
+    assert rel.len() == 2u64
+}

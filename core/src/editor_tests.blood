@@ -1,0 +1,83 @@
+namespace bloodframe_core
+
+priv fn sample_2x2() -> image.Image {
+    // (0,0)=Red, (1,0)=Green, (0,1)=Blue, (1,1)=White
+    image.Image {
+        w: 2u32
+        h: 2u32
+        pixels: [
+            255u8, 0u8, 0u8, 255u8,
+            0u8, 255u8, 0u8, 255u8,
+            0u8, 0u8, 255u8, 255u8,
+            255u8, 255u8, 255u8, 255u8,
+        ]
+    }
+}
+
+test "rotate_cw maps pixels accurately for 90 180 and 270 degrees" {
+    let src = sample_2x2()
+    let r90 = rotate_cw(src, 1u8)
+    // Top-left becomes Blue (0,0,255); top-right becomes Red (255,0,0)
+    assert r90.w == 2u32 && r90.h == 2u32
+    assert r90.pixels[0] == 0u8 && r90.pixels[2] == 255u8
+    assert r90.pixels[4] == 255u8 && r90.pixels[5] == 0u8
+
+    let r180 = rotate_cw(src, 2u8)
+    // Top-left becomes White (255,255,255)
+    assert r180.pixels[0] == 255u8 && r180.pixels[1] == 255u8 && r180.pixels[2] == 255u8
+
+    let r270 = rotate_cw(src, 3u8)
+    // Top-left becomes Green (0,255,0)
+    assert r270.pixels[0] == 0u8 && r270.pixels[1] == 255u8 && r270.pixels[2] == 0u8
+}
+
+test "flip_image swaps horizontal and vertical coordinates" {
+    let src = sample_2x2()
+    let fh = flip_image(src, true, false)
+    assert fh.pixels[0] == 0u8 && fh.pixels[1] == 255u8 // Green now at (0,0)
+    let fv = flip_image(src, false, true)
+    assert fv.pixels[0] == 0u8 && fv.pixels[2] == 255u8 // Blue now at (0,0)
+}
+
+test "compute_crop_rect centers aspect ratio presets" {
+    let sq = compute_crop_rect(400u32, 200u32, .Square1x1)
+    assert sq.x == 100u32 && sq.y == 0u32 && sq.w == 200u32 && sq.h == 200u32
+
+    let r43 = compute_crop_rect(400u32, 400u32, .Ratio4x3)
+    assert r43.w == 400u32 && r43.h == 300u32 && r43.x == 0u32 && r43.y == 50u32
+}
+
+test "apply_color_adjustments handles brightness mono and sepia" {
+    let bright = image.Image { w: 1u32, h: 1u32, pixels: [100u8, 100u8, 100u8, 255u8] }
+    apply_color_adjustments(mut bright, EditParams { brightness: 20i32 })
+    assert bright.pixels[0] > 140u8
+    assert bright.pixels[3] == 255u8
+
+    let mono = image.Image { w: 1u32, h: 1u32, pixels: [255u8, 0u8, 0u8, 255u8] }
+    apply_color_adjustments(mut mono, EditParams { filter: .Mono })
+    assert mono.pixels[0] == mono.pixels[1] && mono.pixels[1] == mono.pixels[2]
+
+    let sep = image.Image { w: 1u32, h: 1u32, pixels: [100u8, 100u8, 100u8, 255u8] }
+    apply_color_adjustments(mut sep, EditParams { filter: .Sepia })
+    assert sep.pixels[0] > sep.pixels[1] && sep.pixels[1] > sep.pixels[2]
+}
+
+test "editor full pipeline encodes valid jpeg and thumbnail decodes it" {
+    let pixels: Vec<u8> = Vec.filled<u8>(32u64 * 24u64 * 4u64, 255u8)
+    for y in 0..24u64 {
+        for x in 0..32u64 {
+            let idx = (y * 32u64 + x) * 4u64
+            pixels[idx] = (x * 7u64).to_u8()
+            pixels[idx + 1u64] = (y * 10u64).to_u8()
+            pixels[idx + 2u64] = 128u8
+        }
+    }
+    let src = image.Image { w: 32u32, h: 24u32, pixels: move pixels }
+    let edited = render_edited(src, EditParams { rotate_steps: 1u8, crop: .Square1x1, filter: .Vivid })
+    assert edited.w == 24u32 && edited.h == 24u32
+    let .Ok(jpeg) = encode_jpeg(edited, 90u32) else { assert false; return }
+    assert jpeg.len() > 20u64
+    assert jpeg[0] == 0xFFu8 && jpeg[1] == 0xD8u8
+    let .Ok(thumb) = decode_thumbnail(jpeg.view_of(), 16u32) else { assert false; return }
+    assert thumb.w == 16u32 && thumb.h == 16u32
+}

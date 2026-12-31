@@ -1,0 +1,71 @@
+namespace bloodframe_core
+
+test "media list binary encode decode round trip" {
+    let items: Vec<MediaItem> = [
+        MediaItem {
+            id: 101u64
+            kind: .Photo
+            width: 4000u32
+            height: 3000u32
+            size_bytes: 2_500_000u64
+            date_sec: 1_700_000_000i64
+            duration_ms: 0u64
+            trashed: false
+            name: "IMG_0001.jpg"
+            album: "Camera"
+            mime: "image/jpeg"
+        },
+        MediaItem {
+            id: 202u64
+            kind: .Video
+            width: 1920u32
+            height: 1080u32
+            size_bytes: 18_000_000u64
+            date_sec: 1_700_000_123i64
+            duration_ms: 65_432u64
+            trashed: true
+            name: "VID_0002.mp4"
+            album: "Movies"
+            mime: "video/mp4"
+        },
+    ]
+    let wire = encode_media_list(items.view_of())
+    let .Some(decoded) = decode_media_list(wire.view_of()) else { assert false; return }
+    assert decoded.len() == 2u64
+    assert decoded[0].id == 101u64
+    assert decoded[0].kind == MediaKind.Photo
+    assert decoded[0].name == "IMG_0001.jpg"
+    assert decoded[0].album == "Camera"
+    assert !decoded[0].trashed
+    assert decoded[1].id == 202u64
+    assert decoded[1].kind == MediaKind.Video
+    assert decoded[1].duration_ms == 65_432u64
+    assert decoded[1].trashed
+}
+
+test "protocol rejects truncated or invalid payloads safely" {
+    assert decode_permission([]).is_none()
+    assert decode_permission([1u8]) == Option.Some(true)
+    assert decode_permission([0u8]) == Option.Some(false)
+    assert decode_media_list([1u8, 0u8]).is_none()
+    assert decode_media_list([5u8, 0u8, 0u8, 0u8]).is_none()
+    assert decode_raw_image_payload([1u8, 2u8, 3u8]).is_none()
+    assert decode_rgba_image_payload([0u8, 0u8, 0u8, 0u8]).is_none()
+    assert decode_video_state([1u8, 0u8, 0u8]).is_none()
+    assert decode_action_result([1u8, 1u8]).is_none()
+}
+
+test "protocol command encoders produce valid headers" {
+    let (code, body) = encode_command(.TrashItems { ids: [10u64, 20u64], to_trash: true })
+    assert code == CMD_TRASH_ITEMS
+    assert body.len() == 5u64 + 16u64
+    assert body[0] == 1u8
+    assert std.bytes.load_u32_le(body.view_of(), 1u64) == 2u32
+    assert std.bytes.load_u64_le(body.view_of(), 5u64) == 10u64
+    assert std.bytes.load_u64_le(body.view_of(), 13u64) == 20u64
+
+    let (scode, sbody) = encode_command(.SaveEdited { item_id: 77u64, jpeg_bytes: [0xFFu8, 0xD8u8], name: "a.jpg" })
+    assert scode == CMD_SAVE_EDITED
+    assert std.bytes.load_u64_le(sbody.view_of(), 0u64) == 77u64
+    assert std.bytes.load_u16_le(sbody.view_of(), 8u64) == 5u16
+}

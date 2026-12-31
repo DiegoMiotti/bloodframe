@@ -1,0 +1,180 @@
+/// Pure-Blood LRU texture pool tracking uploaded Vulkan image slots inside the 48 MiB budget.
+namespace bloodframe_core
+
+pub const DEFAULT_TEXTURE_MAX_BYTES: u64 = 44u64 * 1024u64 * 1024u64
+pub const DEFAULT_TEXTURE_MAX_SLOTS: u64 = 256u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TextureKey {
+    Thumb { id: u64 }
+    Full { id: u64 }
+    EditorPreview
+}
+
+@derive(Copy)
+pub struct TextureEntry {
+    pub key: TextureKey
+    pub image_id: ui.ImageId
+    pub w: u32
+    pub h: u32
+    pub bytes: u64
+    pub last_used: u64
+}
+
+pub struct TexturePool {
+    pub max_bytes: u64
+    pub max_slots: u64
+    pub used_bytes: u64 = 0u64
+    pub clock: u64 = 0u64
+    pub entries: Map<TextureKey, TextureEntry> = Map.new<TextureKey, TextureEntry>()
+    pub pending_releases: Vec<ui.ImageId> = []
+    pub evicted_thumbs: Vec<u64> = []
+}
+
+pub fn TexturePool.new(max_bytes: u64, max_slots: u64) -> TexturePool {
+    TexturePool { max_bytes, max_slots }
+}
+
+pub fn TexturePool.default() -> TexturePool {
+    TexturePool.new(DEFAULT_TEXTURE_MAX_BYTES, DEFAULT_TEXTURE_MAX_SLOTS)
+}
+
+pub fn TexturePool.len(p: TexturePool) -> u64 {
+    p.entries.len()
+}
+
+pub fn TexturePool.peek(p: TexturePool, key: TextureKey) -> Option<TextureEntry> {
+    p.entries.get_cloned(key)
+}
+
+pub fn TexturePool.get_id(mut p: TexturePool, key: TextureKey) -> Option<ui.ImageId> {
+    let .Some(entry) = p.entries.get_cloned(key) else { return .None }
+    p.clock += 1u64
+    let updated = TextureEntry { last_used: p.clock, ..entry }
+    p.entries.insert(key, updated)
+    .Some(entry.image_id)
+}
+
+pub fn TexturePool.touch(mut p: TexturePool, key: TextureKey) {
+    if p.entries.get_cloned(key) is .Some(entry) {
+        p.clock += 1u64
+        let updated = TextureEntry { last_used: p.clock, ..entry }
+        p.entries.insert(key, updated)
+    }
+}
+
+pub fn TexturePool.remove(mut p: TexturePool, key: TextureKey) -> Option<ui.ImageId> {
+    let .Some(entry) = p.entries.remove(key) else { return .None }
+    if p.used_bytes >= entry.bytes {
+        p.used_bytes -= entry.bytes
+    } else {
+        p.used_bytes = 0u64
+    }
+    p.pending_releases.push(entry.image_id)
+    .Some(entry.image_id)
+}
+
+pub fn TexturePool.remove_item(mut p: TexturePool, item_id: u64) {
+    let _ = p.remove(.Thumb { id: item_id })
+    let _ = p.remove(.Full { id: item_id })
+}
+
+pub fn TexturePool.evict_for(mut p: TexturePool, incoming_bytes: u64, incoming_is_new: bool, protected: Option<TextureKey>) {
+    while (p.used_bytes + incoming_bytes > p.max_bytes)
+        || (incoming_is_new && p.entries.len() >= p.max_slots)
+    {
+        let victim: Option<TextureKey> = .None
+        let victim_tick: u64 = std.u64.MAX
+        let victim_bytes: u64 = 0u64
+        let keys = p.entries.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if protected is .Some(pk) && pk == k { continue }
+            if p.entries.get_cloned(k) is .Some(e) {
+                if e.last_used < victim_tick {
+                    victim_tick = e.last_used
+                    victim = .Some(k)
+                    victim_bytes = e.bytes
+                }
+            }
+        }
+        let .Some(vk) = victim else { break }
+        if p.entries.remove(vk) is .Some(removed) {
+            if p.used_bytes >= victim_bytes {
+                p.used_bytes -= victim_bytes
+            } else {
+                p.used_bytes = 0u64
+            }
+            if vk is .Thumb { id } {
+                p.evicted_thumbs.push(id)
+            }
+            p.pending_releases.push(removed.image_id)
+        } else {
+            break
+        }
+    }
+}
+
+pub fn TexturePool.put(
+    mut p: TexturePool,
+    key: TextureKey,
+    image_id: ui.ImageId,
+    w: u32,
+    h: u32,
+    protected: Option<TextureKey>,
+) {
+    let bytes = w.to_u64() * h.to_u64() * 4u64
+    let replacing = false
+    if p.entries.remove(key) is .Some(old) {
+        replacing = true
+        if p.used_bytes >= old.bytes {
+            p.used_bytes -= old.bytes
+        } else {
+            p.used_bytes = 0u64
+        }
+        if old.image_id != image_id {
+            p.pending_releases.push(old.image_id)
+        }
+    }
+    p.evict_for(bytes, true, protected)
+    p.clock += 1u64
+    let _ = replacing
+    p.entries.insert(key, TextureEntry {
+        key,
+        image_id,
+        w,
+        h,
+        bytes,
+        last_used: p.clock,
+    })
+    p.used_bytes += bytes
+}
+
+pub fn TexturePool.drain_releases(mut p: TexturePool) -> Vec<ui.ImageId> {
+    let out: Vec<ui.ImageId> = []
+    for i in 0..p.pending_releases.len() {
+        out.push(p.pending_releases[i])
+    }
+    p.pending_releases.clear()
+    out
+}
+
+pub fn TexturePool.drain_evicted_thumbs(mut p: TexturePool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.evicted_thumbs.len() {
+        out.push(p.evicted_thumbs[i])
+    }
+    p.evicted_thumbs.clear()
+    out
+}
+
+pub fn TexturePool.clear(mut p: TexturePool) {
+    let keys = p.entries.keys_view()
+    for i in 0..keys.len() {
+        if p.entries.get_cloned(keys[i]) is .Some(e) {
+            p.pending_releases.push(e.image_id)
+        }
+    }
+    p.entries = Map.new<TextureKey, TextureEntry>()
+    p.used_bytes = 0u64
+}

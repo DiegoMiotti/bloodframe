@@ -1,0 +1,263 @@
+/// Pure-Blood image decoding, resizing, rotation, flipping, cropping, filters, and color grading.
+namespace bloodframe_core
+
+pub const EDITOR_PROXY_MAX_EDGE: u32 = 720u32
+
+priv fn clamp_u8_i32(v: i32) -> u8 {
+    if v < 0i32 { 0u8 }
+    else if v > 255i32 { 255u8 }
+    else { v.to_u8() }
+}
+
+priv fn jpeg_scale_for(src_w: u32, src_h: u32, target_edge: u32) -> u32 {
+    let max_src = if src_w > src_h { src_w } else { src_h }
+    if target_edge == 0u32 || max_src <= target_edge { return 8u32 }
+    if max_src >= target_edge * 8u32 { return 1u32 }
+    if max_src >= target_edge * 4u32 { return 2u32 }
+    if max_src >= target_edge * 2u32 { return 4u32 }
+    8u32
+}
+
+/// Decode an encoded image and produce a crisp square thumbnail of `target_px x target_px`.
+pub fn decode_thumbnail(bytes: [u8], target_px: u32) -> Result<image.Image, image.Error> {
+    let safe_px: u32 = if target_px < 16u32 { 16u32 } else if target_px > 512u32 { 512u32 } else { target_px }
+    let caps = image.Caps.default()
+    let decoded: image.Image = match image.probe(bytes, caps) {
+        .Some(hdr) => {
+            if hdr.format == image.Format.Jpeg {
+                let sc = jpeg_scale_for(hdr.w, hdr.h, safe_px)
+                try { image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale: sc })? }
+                catch { e => return .Err(e) }
+            } else {
+                try { image.decode(bytes, caps)? }
+                catch { e => return .Err(e) }
+            }
+        }
+        .None => return .Err(image.Error.Unsupported)
+    }
+    if decoded.w == 0u32 || decoded.h == 0u32 {
+        return .Err(image.Error.Malformed)
+    }
+    let side = if decoded.w < decoded.h { decoded.w } else { decoded.h }
+    let cx = (decoded.w - side) / 2u32
+    let cy = (decoded.h - side) / 2u32
+    let cropped = try { image.crop(decoded, image.Rect { x: cx, y: cy, w: side, h: side })? }
+    catch { e => return .Err(e) }
+    if cropped.w == safe_px && cropped.h == safe_px {
+        return .Ok(move cropped)
+    }
+    try image.resize(cropped, safe_px, safe_px)
+}
+
+/// Decode an encoded image and downscale proportionally so longest edge <= `max_edge`.
+pub fn decode_for_viewport(bytes: [u8], max_edge: u32) -> Result<image.Image, image.Error> {
+    let safe_edge: u32 = if max_edge < 64u32 { 64u32 } else if max_edge > 4096u32 { 4096u32 } else { max_edge }
+    let caps = image.Caps.default()
+    let decoded: image.Image = match image.probe(bytes, caps) {
+        .Some(hdr) => {
+            if hdr.format == image.Format.Jpeg {
+                let sc = jpeg_scale_for(hdr.w, hdr.h, safe_edge)
+                try { image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale: sc })? }
+                catch { e => return .Err(e) }
+            } else {
+                try { image.decode(bytes, caps)? }
+                catch { e => return .Err(e) }
+            }
+        }
+        .None => return .Err(image.Error.Unsupported)
+    }
+    downscale_fit(move decoded, safe_edge)
+}
+
+pub fn downscale_fit(move src: image.Image, max_edge: u32) -> Result<image.Image, image.Error> {
+    let w = src.w
+    let h = src.h
+    if w == 0u32 || h == 0u32 { return .Err(image.Error.Malformed) }
+    let longest = if w > h { w } else { h }
+    if longest <= max_edge { return .Ok(move src) }
+    let new_w: u32 = if w >= h {
+        max_edge
+    } else {
+        let calc = (w.to_u64() * max_edge.to_u64() + (h.to_u64() / 2u64)) / h.to_u64()
+        if calc < 1u64 { 1u32 } else { calc.to_u32() }
+    }
+    let new_h: u32 = if h > w {
+        max_edge
+    } else {
+        let calc = (h.to_u64() * max_edge.to_u64() + (w.to_u64() / 2u64)) / w.to_u64()
+        if calc < 1u64 { 1u32 } else { calc.to_u32() }
+    }
+    try image.resize(src, new_w, new_h)
+}
+
+pub fn clone_image(src: view image.Image) -> image.Image {
+    image.Image { w: src.w, h: src.h, pixels: src.pixels.view_of().to_vec() }
+}
+
+/// Rotate RGBA8 image clockwise by `steps * 90` degrees (`0..3`).
+pub fn rotate_cw(src: view image.Image, steps: u8) -> image.Image {
+    let s = steps % 4u8
+    let sw = src.w.to_u64()
+    let sh = src.h.to_u64()
+    if s == 0u8 || sw == 0u64 || sh == 0u64 {
+        return clone_image(src)
+    }
+    let dw: u64 = if s == 2u8 { sw } else { sh }
+    let dh: u64 = if s == 2u8 { sh } else { sw }
+    let out: Vec<u8> = Vec.filled<u8>(dw * dh * 4u64, 0u8)
+    for y in 0..sh {
+        for x in 0..sw {
+            let dx: u64 = if s == 1u8 { sh - 1u64 - y } else if s == 2u8 { sw - 1u64 - x } else { y }
+            let dy: u64 = if s == 1u8 { x } else if s == 2u8 { sh - 1u64 - y } else { sw - 1u64 - x }
+            let si = (y * sw + x) * 4u64
+            let di = (dy * dw + dx) * 4u64
+            out[di] = src.pixels[si]
+            out[di + 1u64] = src.pixels[si + 1u64]
+            out[di + 2u64] = src.pixels[si + 2u64]
+            out[di + 3u64] = src.pixels[si + 3u64]
+        }
+    }
+    image.Image { w: dw.to_u32(), h: dh.to_u32(), pixels: move out }
+}
+
+/// Flip RGBA8 image horizontally and/or vertically.
+pub fn flip_image(src: view image.Image, flip_h: bool, flip_v: bool) -> image.Image {
+    if !flip_h && !flip_v { return clone_image(src) }
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let out: Vec<u8> = Vec.filled<u8>(w * h * 4u64, 0u8)
+    for y in 0..h {
+        let dy = if flip_v { h - 1u64 - y } else { y }
+        for x in 0..w {
+            let dx = if flip_h { w - 1u64 - x } else { x }
+            let si = (y * w + x) * 4u64
+            let di = (dy * w + dx) * 4u64
+            out[di] = src.pixels[si]
+            out[di + 1u64] = src.pixels[si + 1u64]
+            out[di + 2u64] = src.pixels[si + 2u64]
+            out[di + 3u64] = src.pixels[si + 3u64]
+        }
+    }
+    image.Image { w: src.w, h: src.h, pixels: move out }
+}
+
+/// Compute centered crop rectangle for a given aspect ratio preset.
+pub fn compute_crop_rect(w: u32, h: u32, preset: CropPreset) -> image.Rect {
+    if w == 0u32 || h == 0u32 { return image.Rect { x: 0u32, y: 0u32, w: 0u32, h: 0u32 } }
+    let (num, den): (u64, u64) = match preset {
+        .Original => return image.Rect { x: 0u32, y: 0u32, w, h }
+        .Square1x1 => (1u64, 1u64)
+        .Ratio4x3 => (4u64, 3u64)
+        .Ratio16x9 => (16u64, 9u64)
+        .Ratio3x4 => (3u64, 4u64)
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let cw: u64 = 0u64
+    let ch: u64 = 0u64
+    if w64 * den > h64 * num {
+        ch = h64
+        cw = (h64 * num) / den
+    } else {
+        cw = w64
+        ch = (w64 * den) / num
+    }
+    if cw < 1u64 { cw = 1u64 }
+    if ch < 1u64 { ch = 1u64 }
+    let x = (w64 - cw) / 2u64
+    let y = (h64 - ch) / 2u64
+    image.Rect { x: x.to_u32(), y: y.to_u32(), w: cw.to_u32(), h: ch.to_u32() }
+}
+
+pub fn apply_crop(src: view image.Image, preset: CropPreset) -> image.Image {
+    if preset == CropPreset.Original { return clone_image(src) }
+    let rect = compute_crop_rect(src.w, src.h, preset)
+    if rect.w == 0u32 || rect.h == 0u32 || (rect.w == src.w && rect.h == src.h) {
+        return clone_image(src)
+    }
+    try { image.crop(src, rect)? } catch { _ => clone_image(src) }
+}
+
+/// Apply brightness, contrast, saturation, warmth, and quick filter preset in-place.
+pub fn apply_color_adjustments(mut img: image.Image, params: EditParams) {
+    let has_filter = params.filter != FilterPreset.None
+    let has_adj = params.brightness != 0i32
+        || params.contrast != 0i32
+        || params.saturation != 0i32
+        || params.warmth != 0i32
+    if !has_filter && !has_adj { return }
+
+    // Fixed-point 256-scale factors for fast integer pixel math.
+    let bright_shift: i32 = (params.brightness * 255i32) / 100i32
+    let contrast_fac: i32 = 256i32 + (params.contrast * 220i32) / 100i32
+    let sat_fac: i32 = 256i32 + (params.saturation * 256i32) / 100i32
+    let warm_shift: i32 = (params.warmth * 36i32) / 100i32
+
+    let extra_contrast: i32 = match params.filter {
+        .HighContrast => 360i32
+        .Vivid => 286i32
+        _ => 256i32
+    }
+    let extra_sat: i32 = match params.filter {
+        .Vivid => 348i32
+        .Mono => 0i32
+        _ => 256i32
+    }
+    let total_contrast = (contrast_fac * extra_contrast) / 256i32
+    let total_sat = (sat_fac * extra_sat) / 256i32
+    let do_sepia = params.filter == FilterPreset.Sepia
+
+    let len = img.pixels.len()
+    let i: u64 = 0u64
+    while i + 3u64 < len {
+        let r: i32 = img.pixels[i].to_i32()
+        let g: i32 = img.pixels[i + 1u64].to_i32()
+        let b: i32 = img.pixels[i + 2u64].to_i32()
+
+        // Brightness + Contrast
+        r = ((r - 128i32) * total_contrast) / 256i32 + 128i32 + bright_shift
+        g = ((g - 128i32) * total_contrast) / 256i32 + 128i32 + bright_shift
+        b = ((b - 128i32) * total_contrast) / 256i32 + 128i32 + bright_shift
+
+        // Warmth (shifts red up and blue down)
+        r += warm_shift
+        b -= warm_shift
+
+        // Saturation using Rec.709 integer luma weights (54, 183, 19) / 256
+        if total_sat != 256i32 {
+            let luma = (r * 54i32 + g * 183i32 + b * 19i32) / 256i32
+            r = luma + ((r - luma) * total_sat) / 256i32
+            g = luma + ((g - luma) * total_sat) / 256i32
+            b = luma + ((b - luma) * total_sat) / 256i32
+        }
+
+        // Sepia tone matrix
+        if do_sepia {
+            let sr = (r * 101i32 + g * 197i32 + b * 48i32) / 256i32
+            let sg = (r * 89i32 + g * 176i32 + b * 43i32) / 256i32
+            let sb = (r * 70i32 + g * 137i32 + b * 34i32) / 256i32
+            r = sr
+            g = sg
+            b = sb
+        }
+
+        img.pixels[i] = clamp_u8_i32(r)
+        img.pixels[i + 1u64] = clamp_u8_i32(g)
+        img.pixels[i + 2u64] = clamp_u8_i32(b)
+        i += 4u64
+    }
+}
+
+/// Full edit pipeline: rotate -> flip -> crop -> color adjustments.
+pub fn render_edited(src: view image.Image, params: EditParams) -> image.Image {
+    let rotated = rotate_cw(src, params.rotate_steps)
+    let flipped = flip_image(rotated, params.flip_h, params.flip_v)
+    let cropped = apply_crop(flipped, params.crop)
+    apply_color_adjustments(mut cropped, params)
+    move cropped
+}
+
+pub fn encode_jpeg(img: image.Image, quality: u32) -> Result<Vec<u8>, image.Error> {
+    let q = if quality < 10u32 { 10u32 } else if quality > 100u32 { 100u32 } else { quality }
+    try image.jpeg_encode(img, q)
+}

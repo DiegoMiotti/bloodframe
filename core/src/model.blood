@@ -1,0 +1,229 @@
+/// Core domain types, messages, commands, and state for Bloodframe.
+namespace bloodframe_core
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MediaKind {
+    Photo
+    Video
+}
+
+pub struct MediaItem {
+    pub id: u64
+    pub kind: MediaKind
+    pub width: u32
+    pub height: u32
+    pub size_bytes: u64
+    pub date_sec: i64
+    pub duration_ms: u64
+    pub trashed: bool
+    pub name: str
+    pub album: str
+    pub mime: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Tab {
+    All
+    Photos
+    Videos
+    Albums
+    Trash
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SortOrder {
+    DateDesc
+    DateAsc
+    NameAsc
+    SizeDesc
+}
+
+@derive(Copy, Eq, Show)
+pub enum Screen {
+    Grid
+    Viewer { item_id: u64 }
+    Editor { item_id: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorTool {
+    Adjust
+    Crop
+    Filter
+}
+
+@derive(Copy, Eq, Show)
+pub enum CropPreset {
+    Original
+    Square1x1
+    Ratio4x3
+    Ratio16x9
+    Ratio3x4
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterPreset {
+    None
+    Mono
+    Vivid
+    Sepia
+    HighContrast
+}
+
+@derive(Copy, Eq, Show)
+pub struct EditParams {
+    pub rotate_steps: u8 = 0u8
+    pub flip_h: bool = false
+    pub flip_v: bool = false
+    pub crop: CropPreset = .Original
+    pub filter: FilterPreset = .None
+    pub brightness: i32 = 0i32
+    pub contrast: i32 = 0i32
+    pub saturation: i32 = 0i32
+    pub warmth: i32 = 0i32
+}
+
+pub fn EditParams.is_identity(p: EditParams) -> bool {
+    (p.rotate_steps % 4u8) == 0u8
+        && !p.flip_h
+        && !p.flip_v
+        && p.crop == CropPreset.Original
+        && p.filter == FilterPreset.None
+        && p.brightness == 0i32
+        && p.contrast == 0i32
+        && p.saturation == 0i32
+        && p.warmth == 0i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfirmAction {
+    None
+    DeleteSelected
+    DeleteSingle { item_id: u64 }
+    EmptyTrash
+}
+
+pub enum OutCommand {
+    RequestPermission
+    RefreshMedia
+    LoadThumb { item_id: u64, size_px: u32 }
+    LoadFull { item_id: u64, max_dim: u32 }
+    LoadEditSource { item_id: u64 }
+    TrashItems { ids: Vec<u64>, to_trash: bool }
+    DeleteItems { ids: Vec<u64> }
+    ShareItems { ids: Vec<u64> }
+    SaveEdited { item_id: u64, jpeg_bytes: Vec<u8>, name: str }
+    VideoOpen { item_id: u64 }
+    VideoPlayPause { playing: bool }
+    VideoSeek { pos_ms: u64 }
+    VideoClose
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    SelectTab { tab: Tab }
+    SelectAlbum { idx: u32 }
+    ClearAlbum
+    ToggleGridCols
+    CycleSort
+    OpenItem { item_id: u64 }
+    ToggleSelectMode
+    ToggleSelectItem { item_id: u64 }
+    SelectAllVisible
+    ClearSelection
+    RequestTrashSelected
+    RequestRestoreSelected
+    RequestDeleteSelected
+    RequestEmptyTrash
+    ConfirmYes
+    ConfirmCancel
+    ShareSelected
+    ViewerToggleChrome
+    ViewerPrev
+    ViewerNext
+    ViewerResetZoom
+    ViewerToggleInfo
+    ViewerTrash
+    ViewerRestore
+    ViewerDelete
+    ViewerShare
+    ViewerToggleVideo
+    OpenEditor { item_id: u64 }
+    EditorSelectTool { tool: EditorTool }
+    EditorRotateCw
+    EditorRotateCcw
+    EditorFlipH
+    EditorFlipV
+    EditorSetCrop { crop: CropPreset }
+    EditorSetFilter { filter: FilterPreset }
+    EditorSetBrightness { val: i32 }
+    EditorSetContrast { val: i32 }
+    EditorSetSaturation { val: i32 }
+    EditorSetWarmth { val: i32 }
+    EditorReset
+    EditorSave
+    EditorCancel
+    RequestPermission
+    Refresh
+    DismissToast
+    BackPressed
+}
+
+pub struct AppState {
+    pub items: Vec<MediaItem> = []
+    pub item_index: Map<u64, u64> = Map.new<u64, u64>()
+    pub visible_indices: Vec<u64> = []
+    pub cached_trash_count: u64 = 0u64
+    pub albums: Vec<str> = []
+    pub album_counts: Vec<u64> = []
+    pub album_covers: Vec<u64> = []
+    pub active_album: Option<u32> = .None
+    pub tab: Tab = .All
+    pub sort: SortOrder = .DateDesc
+    pub grid_cols: u8 = 3u8
+    pub screen: Screen = .Grid
+    pub selecting: bool = false
+    pub selected: Set<u64> = Set.new<u64>()
+    pub confirm: ConfirmAction = .None
+    pub has_permission: bool = false
+    pub loading: bool = false
+    pub toast: Option<str> = .None
+    pub toast_until_ns: u64 = 0u64
+    pub viewer_chrome: bool = true
+    pub viewer_info: bool = false
+    pub viewer_zoom: f32 = 1.0
+    pub viewer_pan_x: f32 = 0.0
+    pub viewer_pan_y: f32 = 0.0
+    pub video_playing: bool = false
+    pub video_pos_ms: u64 = 0u64
+    pub video_dur_ms: u64 = 0u64
+    pub edit_tool: EditorTool = .Adjust
+    pub edit_params: EditParams = EditParams {}
+    pub edit_dirty: bool = false
+    pub edit_saving: bool = false
+    pub edit_source: Option<image.Image> = .None
+    pub edit_proxy: Option<image.Image> = .None
+    pub edit_preview_dirty: bool = false
+    pub insets: ui.android.Insets = ui.android.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    pub viewport_w: f32 = 412.0
+    pub viewport_h: f32 = 915.0
+    pub scale: f32 = 2.625
+    pub grid_scroll_y: f32 = 0.0
+    pub grid_view_h: f32 = 915.0
+    pub grid_win_first_row: u64 = 0u64
+    pub grid_win_end_row: u64 = 32u64
+    pub grid_last_scroll_y: f32 = 0.0
+    pub grid_last_touch_first: u64 = std.u64.MAX
+    pub grid_last_touch_end: u64 = 0u64
+    pub pending_cmds: Vec<OutCommand> = []
+    pub requested_thumbs: Set<u64> = Set.new<u64>()
+    pub in_flight_thumbs: Set<u64> = Set.new<u64>()
+    pub requested_full: u64 = 0u64
+    pub textures: TexturePool = TexturePool.default()
+    pub dirty_ui: bool = true
+    pub now_ns: u64 = 0u64
+}
+
+pub fn AppState.new() -> AppState {
+    AppState {}
+}
